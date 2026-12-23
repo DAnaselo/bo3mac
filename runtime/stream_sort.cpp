@@ -4,7 +4,7 @@
 // The streamer keeps two lists of image parts sorted by importance. When a list has as many entries as last
 // time, the game assumes that it is almost sorted and repairs it with an insertion sort. But that sort moves an
 // entry past all entries that rank equal, so it reverses them each time and the list never is almost sorted.
-// On a large Workshop map this took 0.2 to 0.8 s, several times a minute, while the main thread waited.
+// On a large Workshop map this took 0.2 to 1 s per call while the main thread waited.
 //
 // The result is the game's, including the order of entries that rank equal (see stream_sort). Measurements are in
 // docs/texture-streaming.md.
