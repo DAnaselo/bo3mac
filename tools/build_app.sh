@@ -6,10 +6,7 @@ MCPU="$(python3 "$ROOT/tools/bo3_paths.py" --mcpu)"
 APP_OUT="${1:-$ROOT/build/BO3 Mac.app}"
 LOADER_BIN="$ROOT/build/bo3_loader"
 
-if [ ! -x "$LOADER_BIN" ]; then
-    echo "[build_app] Building bo3_loader..."
-    make -C "$ROOT" build/bo3_loader
-fi
+make -C "$ROOT" build/bo3_loader
 
 case "$APP_OUT" in
     *.app) ;;
@@ -22,10 +19,11 @@ mkdir -p "$APP_OUT/Contents/MacOS" "$APP_OUT/Contents/Resources"
 
 echo "[build_app] Compiling BO3MacLauncher (arm64, $MCPU, -O3 -DNDEBUG)..."
 clang++ -arch arm64 -mcpu="$MCPU" -mmacosx-version-min=13.0 -std=c++20 -O3 -DNDEBUG -Wall -Wextra -fobjc-arc \
-    "$ROOT/launcher/BO3MacLauncher.mm" \
+    "$ROOT/launcher/BO3MacLauncher.mm" "$ROOT/launcher/WorkshopView.mm" \
     -framework Cocoa -framework Metal -framework MetalFX \
     -o "$APP_OUT/Contents/MacOS/BO3MacLauncher"
 
+cp "$ROOT/tools/workshop.py" "$ROOT/tools/bo3_paths.py" "$APP_OUT/Contents/Resources/"
 cp "$LOADER_BIN" "$APP_OUT/Contents/MacOS/bo3_loader"
 chmod +x "$APP_OUT/Contents/MacOS/bo3_loader" "$APP_OUT/Contents/MacOS/BO3MacLauncher"
 

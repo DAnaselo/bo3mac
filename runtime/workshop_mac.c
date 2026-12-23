@@ -56,11 +56,20 @@ extern GuestRet orig_g_100e09aa9(SHIM_PARAMS); // HKAI_InitMapData
 extern GuestRet orig_g_101345b12(SHIM_PARAMS); // DB_FindXAssetHeader
 extern GuestRet orig_g_100f16d9a(SHIM_PARAMS); // Com_GetBuildIntField
 extern GuestRet g_100e71e51(SHIM_PARAMS);      // Com_Error
+extern GuestRet g_100e71737(SHIM_PARAMS);      // true in the frontend (assets live under maps/core/)
 
 // Guest global: sSessionModeState at 0x106939a14 (low 4 bits = game mode).
 #define BO3_VA_SESSION_MODE_STATE 0x106939a14ULL
+// Guest char[0x104]: absolute Assets path, stored at startup. HKAI_InitMapData opens Physics/ below it.
+#define BO3_VA_BASE_PATH 0x104ae9c00ULL
 
-static const char *bo3_gamemode_string(void) {
+static const char *bo3_gamemode_string(GuestContext *ctx, uint64_t rsp) {
+    uint64_t call_sp = ((rsp - 128) & ~15ULL) - 8;
+    *(uint64_t *)(uintptr_t)call_sp = 0;
+    GuestRet frontend = g_100e71737(ctx, call_sp, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+                                    guest_xmm_zero(), guest_xmm_zero(), guest_xmm_zero(), guest_xmm_zero(),
+                                    guest_xmm_zero(), guest_xmm_zero(), guest_xmm_zero(), guest_xmm_zero());
+    if (frontend.rax_rdx[0] & 0xFFu) return "core";
     uint32_t bits = *(const volatile uint32_t *)(uintptr_t)BO3_VA_SESSION_MODE_STATE;
     switch (bits & 0xFu) {
         case 0: return "zm";
@@ -130,6 +139,20 @@ static void *bo3_find_xasset_header(GuestContext *ctx, uint64_t rsp, int type, c
     return (void *)(uintptr_t)r.rax_rdx[0];
 }
 
+// Called before a fatal navigation error: give a stock file that could not be seen a moment ago
+// up to a second to come back. A file that is really missing still ends in the error.
+static bool bo3_stock_nav_recovered(const char *path, int first_errno) {
+    for (int i = 0; i < 10; i++) {
+        if (access(path, F_OK) == 0) {
+            fprintf(stderr, "[workshop] '%s' is available again (was: %s)\n", path, strerror(first_errno));
+            fflush(stderr);
+            return true;
+        }
+        usleep(100000);
+    }
+    return false;
+}
+
 // 0x100e09aa9: HKAI_InitMapData(const char *mapname, char restart)
 SHIM_DEF(g_100e09aa9) {
     const char *mapname = (const char *)(uintptr_t)rdi;
@@ -139,19 +162,28 @@ SHIM_DEF(g_100e09aa9) {
         return ret_void();
     }
 
+    // Look where the original will open the file. A relative path would depend on the working
+    // directory, which any thread or system library can change for the whole process.
+    const char *base = (const char *)(uintptr_t)BO3_VA_BASE_PATH;
     char stock_path[512];
-    if (snprintf(stock_path, sizeof(stock_path), "Physics/%s_navmesh.hkt", mapname) >= (int)sizeof(stock_path)) {
+    if (snprintf(stock_path, sizeof(stock_path), "%s%sPhysics/%s_navmesh.hkt",
+                 base, base[0] ? "/" : "", mapname) >= (int)sizeof(stock_path)) {
         bo3_call_com_error(ctx, rsp, __LINE__, "^7[^6bo3mac^7] Navigation path is too long.");
         return ret_void();
     }
 
     bool force_convert = (strcmp(mapname, "cp_mi_cairo_infection2") == 0);
-    if (access(stock_path, F_OK) != 0 || force_convert) {
-        const char *mode_str = bo3_gamemode_string();
+    int stock_errno = access(stock_path, F_OK) == 0 ? 0 : errno;
+    if (stock_errno || force_convert) {
+        const char *mode_str = bo3_gamemode_string(ctx, rsp);
         char asset_path[512];
         snprintf(asset_path, sizeof(asset_path), "maps/%s/%s_navmesh", mode_str, mapname);
         NavMeshData *mesh = (NavMeshData *)bo3_find_xasset_header(ctx, rsp, ASSET_TYPE_NAVMESH, asset_path, 1, -1);
         if (!mesh) {
+            if (stock_errno && bo3_stock_nav_recovered(stock_path, stock_errno)) goto load;
+            fprintf(stderr, "[workshop] No navigation data for '%s': no asset '%s'; '%s': %s\n", mapname, asset_path,
+                    stock_path, stock_errno ? strerror(stock_errno) : "present, but must be converted");
+            fflush(stderr);
             char err_msg[512];
             snprintf(err_msg, sizeof(err_msg),
                      "^7[^6bo3mac^7] Failed to load navigation data for '^2%s^7'.", mapname);
@@ -183,6 +215,7 @@ SHIM_DEF(g_100e09aa9) {
             if (!bo3_convert_nav(mesh, volume, output_prefix, conv_err, sizeof(conv_err))) {
                 fprintf(stderr, "[workshop] Havok nav conversion failed for '%s': %s\n", mapname, conv_err);
                 fflush(stderr);
+                if (stock_errno && bo3_stock_nav_recovered(stock_path, stock_errno)) goto load;
                 char err_msg[512];
                 snprintf(err_msg, sizeof(err_msg),
                          "^7[^6bo3mac^7] Native navigation conversion failed for '^2%s^7': %s", mapname, conv_err);
@@ -194,6 +227,7 @@ SHIM_DEF(g_100e09aa9) {
         }
     }
 
+load:
     return orig_g_100e09aa9(ctx, rsp, rdi, rsi, rdx, rcx, r8, r9,
                             xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7);
 }

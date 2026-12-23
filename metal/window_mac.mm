@@ -965,7 +965,29 @@ struct GuestLaunchArgs {
     char **argv;
 };
 
+// The game's Main thread waits for its render, server and job threads, so one of them losing its core to another busy
+// app delays the frame. A default thread also loses priority the more it computes. A SCHED_RR thread keeps its own,
+// unless it computes for a second without a pause. 38 is just above user-initiated work (37) and below interfaces
+// (46), including AppKit here and shader workers that a waiting game thread lends its priority to. Threads that a
+// raised thread creates start at their usual priority. Measurements are in docs/thread-priority.md.
+void bo3_raise_frame_thread(void) {
+    static const bool on = [] {
+        const char *s = getenv("BO3MAC_GAME_PRIORITY");
+        return !(s && strcmp(s, "0") == 0);
+    }();
+    if (!on) return;
+    sched_param param = {};
+    param.sched_priority = 38;
+    const int rc = pthread_setschedparam(pthread_self(), SCHED_RR, &param);
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true)) return;
+    if (rc == 0) fprintf(stderr, "[bo3_mac] game threads: fixed priority %d\n", param.sched_priority);
+    else fprintf(stderr, "[bo3_mac] game threads: default priority (%s)\n", strerror(rc));
+    fflush(stderr);
+}
+
 static void *guest_main_pthread(void *arg) {
+    bo3_raise_frame_thread();
     GuestLaunchArgs *a = (GuestLaunchArgs *)arg;
     int rc = a->fn(a->argc, a->argv);
     fprintf(stderr, "[bo3_mac] guest main returned %d, terminating app\n", rc);

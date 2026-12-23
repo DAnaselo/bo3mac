@@ -1032,9 +1032,16 @@ SHIM_DEF(g_1001119cd) {
     return ret_u64(1);
 }
 
+// Threads the game's Main thread waits for during a frame. The job workers have their own entry point; the engine's
+// other threads share one that takes an index into its thread table (1 = renderer, 10 = server).
+static bool bo3_is_frame_thread(uint64_t start_va, uint64_t param) {
+    return start_va == 0x1011a759eULL || (start_va == 0x100d0637fULL && (param == 1 || param == 10));
+}
+
 // Win32 CreateThread trampoline (uses unified TID allocator + Aspyr TLV 0x102104e20!)
 static void *bo3_win32_thread_trampoline(void *arg) {
     Bo3Handle *h = (Bo3Handle *)arg;
+    if (bo3_is_frame_thread(h->start_va, h->param)) bo3_raise_frame_thread();
     // Wait if CREATE_SUSPENDED
     pthread_mutex_lock(&h->mtx);
     while (h->suspended) pthread_cond_wait(&h->cond, &h->mtx);

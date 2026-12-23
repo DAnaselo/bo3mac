@@ -746,6 +746,13 @@ static Bo3OverlayController *g_ui = nil;
     resetBtn.frame = NSMakeRect(24, 16, 156, 30);
     [root addSubview:resetBtn];
 
+    if (getenv("BO3MAC_REFRESH_NAME")) {
+        NSButton *maps = [NSButton buttonWithTitle:@"Refresh Maps" target:self action:@selector(onRefreshMaps:)];
+        maps.frame = NSMakeRect(187, 16, 148, 30);
+        maps.toolTip = @"Rescan Workshop files in the launcher. Restart BO3 to load new maps.";
+        [root addSubview:maps];
+    }
+
     NSButton *doneBtn = [NSButton buttonWithTitle:@"Done (F10)" target:self action:@selector(onDone:)];
     doneBtn.bezelStyle = NSBezelStyleRounded;
     doneBtn.keyEquivalent = @"\r";
@@ -819,6 +826,12 @@ static Bo3OverlayController *g_ui = nil;
     [self syncControlsFromSettings];
     [self refreshHudVisibility];
 }
+- (void)onRefreshMaps:(id)sender {
+    const char *name = getenv("BO3MAC_REFRESH_NAME");
+    if (name) [NSDistributedNotificationCenter.defaultCenter postNotificationName:@(name)
+        object:nil userInfo:nil deliverImmediately:YES];
+}
+
 - (void)onDone:(id)sender {
     (void)sender;
     bo3_ui_close_settings_panel();

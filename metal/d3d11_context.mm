@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <cmath>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -71,22 +74,25 @@ void Bo3UploadRing::advance_frame(id<MTLDevice> dev, uint64_t completed_fence, v
         if (!waited_idle && wait_gpu_idle) wait_gpu_idle();
         waited_idle = true;
     };
-    // Preserve any persistent dynamic/renamed buffer still referencing the expiring ring slot
-    // by allocating a FRESH shared MTLBuffer and swapping b->mtl_buf (ARC keeps the old
-    // MTLBuffer alive for any in-flight GPU command buffers -> zero CPU/GPU race!).
+    // Preserve any persistent dynamic/renamed buffer still referencing the expiring ring slot in its own
+    // mtl_buf. Every GPU use of mtl_buf was recorded before the DISCARD that moved the buffer into this
+    // slot, so slot_fence covers it: once that has completed, mtl_buf is idle and can be written. Otherwise
+    // swap in a FRESH MTLBuffer (ARC keeps the old one alive for in-flight GPU command buffers).
     if (expiring_epoch != 0 && !slot_users[next].empty()) {
         for (Bo3MetalBuffer *b : slot_users[next]) {
             if (b->dyn_epoch == expiring_epoch && b->dyn_buf && b->desc.ByteWidth > 0) {
                 size_t sz = std::max<size_t>(b->desc.ByteWidth, 256);
                 sz = (sz + 15) & ~15ULL;
                 const uint8_t *src = (const uint8_t *)b->dyn_buf.contents + b->dyn_offset;
-                id<MTLBuffer> fresh = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
-                if (fresh) {
-                    memcpy(fresh.contents, src, b->desc.ByteWidth);
+                const bool idle = b->mtl_buf && b->mtl_len >= sz && completed_fence >= slot_fence[next];
+                id<MTLBuffer> dst = idle ? b->mtl_buf
+                                         : [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+                if (dst) {
+                    memcpy(dst.contents, src, b->desc.ByteWidth);
                     if (sz > b->desc.ByteWidth) {
-                        memset((uint8_t *)fresh.contents + b->desc.ByteWidth, 0, sz - b->desc.ByteWidth);
+                        memset((uint8_t *)dst.contents + b->desc.ByteWidth, 0, sz - b->desc.ByteWidth);
                     }
-                    b->mtl_buf = fresh;
+                    b->mtl_buf = dst;
                     b->mtl_len = (uint64_t)sz;
                 } else if (b->mtl_buf && b->mtl_buf.length >= b->desc.ByteWidth &&
                            b->mtl_buf.contents != (const void *)src) {
@@ -153,11 +159,11 @@ struct Bo3PsoKey {
 };
 
 struct Bo3PsoKeyHash {
-    size_t operator()(const Bo3PsoKey &k) const {
-        const uint8_t *p = (const uint8_t *)&k;
-        uint64_t h = 14695981039346656037ULL;
-        for (size_t i = 0; i < sizeof(k); i++) { h ^= p[i]; h *= 1099511628211ULL; }
-        return (size_t)h;
+    size_t operator()(const Bo3PsoKey &k) const noexcept {
+        // Hash the same bytes as operator== without a byte-at-a-time dependency
+        // chain. This table is process-local, so no persisted hash depends on it.
+        static_assert(std::has_unique_object_representations_v<Bo3PsoKey>);
+        return std::hash<std::string_view>{}({reinterpret_cast<const char *>(&k), sizeof(k)});
     }
 };
 
@@ -269,6 +275,7 @@ struct Bo3MetalContext {
     uint64_t       active_ds_bytes;
     uint64_t       active_st_bytes;
     bool           active_uav_only;
+    bool           active_scissor_empty; // refreshed on pass creation, RSSetState and RSSetScissorRects
     bool           pass_has_frag_uav_write; // a draw in the open render pass wrote PS UAVs
     bool           frag_barrier_ok;         // GPU supports render-encoder fragment->* memory barriers
     uint32_t       pass_w;
@@ -311,8 +318,12 @@ struct Bo3MetalContext {
     Bo3MetalShader       *cs;
     Bo3MetalBuffer       *vs_cb[14], *ps_cb[14], *cs_cb[14];
     Bo3MetalSRV          *vs_srv[128], *ps_srv[128], *cs_srv[128];
+    // Context bindings persist across encoders. Track all occupied slots,
+    // including inputs unused by the current shader, for output hazard checks.
+    struct SrvMask { uint64_t words[2] = {}; } vs_bound, ps_bound, cs_bound;
     Bo3MetalSamplerState *vs_smp[16], *ps_smp[16], *cs_smp[16];
     Bo3MetalUAV          *cs_uav[64];
+    uint64_t cs_uav_bound = 0;
 
     // Upload ring & PSO cache
     Bo3UploadRing upload_ring;
@@ -325,7 +336,16 @@ struct Bo3MetalContext {
     id<MTLRenderPipelineState> blit_present_pso;
     // Generic.metallib aggregate uavCounters table (8 x uint32_t)
     id<MTLBuffer> uav_counter_table;
-    // Lazily compiled compute PSOs for ClearUnorderedAccessViewUint/Float & unaligned byte copies
+    // Workers publish disjoint PSO sets. Join before first use or context teardown.
+    dispatch_group_t present_job = nil, clear_job = nil;
+    static bool join_pipeline_job(dispatch_group_t __strong &job, bool do_not_wait = false) {
+        if (!job) return true;
+        if (dispatch_group_wait(job, do_not_wait ? DISPATCH_TIME_NOW : DISPATCH_TIME_FOREVER))
+            return false;
+        job = nil;
+        return true;
+    }
+    // Compute PSOs for ClearUnorderedAccessViewUint/Float & unaligned byte copies
     bool clear_uav_psos_init = false;
     id<MTLComputePipelineState> clear_uav_buf_pso;
     id<MTLComputePipelineState> clear_uav_bytes_pso;
@@ -382,6 +402,13 @@ struct Bo3MetalContext {
     uint64_t              perf_load_bytes = 0;    // under lock
     uint64_t              perf_store_bytes = 0;   // under lock
     uint64_t              perf_win_frames = 0;
+    uint64_t              last_present_ticks = 0;
+    uint64_t              present_intervals[1000];
+    unsigned              interval_count = 0;
+    // Per --perf window: slowest Present interval and hitch counts; shader/PSO stall baseline.
+    uint64_t              perf_win_worst_ticks = 0;
+    uint32_t              perf_win_hitch25 = 0, perf_win_hitch50 = 0;
+    Bo3ShaderStallStats   perf_stall_base = {};
     uint64_t              perf_base_draws = 0, perf_base_dispatches = 0, perf_base_passes = 0;
     uint64_t              perf_base_skips = 0, perf_base_pso_builds = 0;
     Bo3PerfSnapshot       perf_last = {};
@@ -435,6 +462,29 @@ struct Bo3MetalContext {
     void materialize_srv_uav_reads(Bo3ShaderStage stage);
     void release_clear_list();
     // M5 render-encoder state dedup (render_enc must be open)
+    // Only immutable texture views and samplers can be reused within one encoder.
+    // Buffers may be renamed without a Set call. UAVs may overwrite texture slots.
+    struct StageCache {
+        const Bo3BindingMap *map = nullptr;
+        uint64_t clean[2] = {};
+        bool samplers_bound = false;
+    } vs_cache, ps_cache;
+    void replace_srv(Bo3MetalSRV **slots, unsigned index, Bo3MetalSRV *view) {
+        auto &bound = slots == vs_srv ? vs_bound : (slots == ps_srv ? ps_bound : cs_bound);
+        const uint64_t bit = 1ull << (index % 64);
+        if (slots != cs_srv) {
+            auto &cache = slots == vs_srv ? vs_cache : ps_cache;
+            cache.clean[index / 64] &= ~bit;
+        }
+        if (view) {
+            view->com.add_ref();
+            bound.words[index / 64] |= bit;
+        } else {
+            bound.words[index / 64] &= ~bit;
+        }
+        if (slots[index]) slots[index]->com.release();
+        slots[index] = view;
+    }
     void reset_enc_state_cache();
     void enc_set_pso(id<MTLRenderPipelineState> pso);
     void enc_set_dss(id<MTLDepthStencilState> dss, uint32_t ref);
@@ -450,7 +500,7 @@ struct Bo3MetalContext {
     void ensure_clear_uav_psos();
     bool ensure_render_pass();
     void apply_live_scissor();
-    bool scissor_is_empty() const;
+    MTLScissorRect clipped_scissor() const;
     id<MTLDepthStencilState> select_active_dss() const;
     bool srv_conflicts_with_outputs(const Bo3MetalSRV *v) const;
     void unbind_srvs_overlapping(const struct Bo3SubRange &out);
@@ -622,23 +672,16 @@ static uint32_t vertex_format_byte_size(MTLVertexFormat vf) {
 }
 
 static uint8_t find_zero_vb_mbuf(const Bo3MetalInputLayout *il, const Bo3BindingMap *vs_map) {
-    bool used[31] = {false};
-    if (il) {
-        for (const auto &el : il->elements) {
-            if (el.attr_index >= 0 && el.attr_index < 31 && el.input_slot < 16) {
-                used[30 - el.input_slot] = true;
-            }
-        }
-    }
+    const unsigned slots = il ? il->slot_mask : 0;
     uint8_t min_free = vs_map ? (uint8_t)(vs_map->max_buf_idx + 1) : 15;
     // Prefer high VB buffer indices starting from slot 15 (mbuf=15) up to 30
     for (int s = 15; s >= 0; s--) {
         uint8_t mb = (uint8_t)(30 - s);
-        if (!used[mb] && mb >= min_free) return mb;
+        if (!(slots & (1u << s)) && mb >= min_free) return mb;
     }
     for (int s = 15; s >= 0; s--) {
         uint8_t mb = (uint8_t)(30 - s);
-        if (!used[mb]) return mb;
+        if (!(slots & (1u << s))) return mb;
     }
     return 15;
 }
@@ -749,25 +792,27 @@ bool Bo3MetalContext::srv_conflicts_with_outputs(const Bo3MetalSRV *v) const {
         if (om_uavs[i] && views_overlap(sr, range_of_uav(om_uavs[i]))) return true;
     }
     if (dsv && views_overlap(sr, range_of_dsv(dsv, true))) return true;
-    for (uint32_t i = 0; i < 64; i++) {
-        if (cs_uav[i] && views_overlap(sr, range_of_uav(cs_uav[i]))) return true;
+    for (uint64_t mask = cs_uav_bound; mask; mask &= mask - 1) {
+        auto *uav = cs_uav[__builtin_ctzll(mask)];
+        if (uav->resource == sr.res && views_overlap(sr, range_of_uav(uav))) return true;
     }
     return false;
 }
 
 void Bo3MetalContext::unbind_srvs_overlapping(const Bo3SubRange &out) {
     if (!out.res) return;
-    auto clear_stage = [&](Bo3MetalSRV **arr) {
-        for (int i = 0; i < 128; i++) {
-            if (arr[i] && views_overlap(out, range_of_srv(arr[i]))) {
-                arr[i]->com.release();
-                arr[i] = nullptr;
+    auto clear_stage = [&](Bo3MetalSRV **arr, const SrvMask &bound) {
+        for (unsigned word = 0; word < 2; ++word) {
+            for (uint64_t mask = bound.words[word]; mask; mask &= mask - 1) {
+                unsigned i = word * 64 + __builtin_ctzll(mask);
+                if (arr[i]->resource == out.res && views_overlap(out, range_of_srv(arr[i])))
+                    replace_srv(arr, i, nullptr);
             }
         }
     };
-    clear_stage(vs_srv);
-    clear_stage(ps_srv);
-    clear_stage(cs_srv);
+    clear_stage(vs_srv, vs_bound);
+    clear_stage(ps_srv, ps_bound);
+    clear_stage(cs_srv, cs_bound);
 }
 
 void Bo3MetalContext::unbind_uavs_overlapping(const Bo3SubRange &out, bool include_om, bool include_cs) {
@@ -777,14 +822,17 @@ void Bo3MetalContext::unbind_uavs_overlapping(const Bo3SubRange &out, bool inclu
             if (om_uavs[i] && views_overlap(out, range_of_uav(om_uavs[i]))) {
                 om_uavs[i]->com.release();
                 om_uavs[i] = nullptr;
+                om_dirty = true;
             }
         }
     }
     if (include_cs) {
-        for (int i = 0; i < 64; i++) {
-            if (cs_uav[i] && views_overlap(out, range_of_uav(cs_uav[i]))) {
+        for (uint64_t mask = cs_uav_bound; mask; mask &= mask - 1) {
+            unsigned i = __builtin_ctzll(mask);
+            if (cs_uav[i]->resource == out.res && views_overlap(out, range_of_uav(cs_uav[i]))) {
                 cs_uav[i]->com.release();
                 cs_uav[i] = nullptr;
+                cs_uav_bound &= ~(1ull << i);
             }
         }
     }
@@ -854,7 +902,7 @@ void Bo3MetalContext::record_clear(Bo3MetalTexture *t, const Bo3TexPendingClear 
 // May release the list's COM ref (and destroy `t`): never touch `t` after calling this.
 void Bo3MetalContext::unlist_if_clean(Bo3MetalTexture *t) {
     if (!t->in_clear_list || !t->pending_clears.empty()) return;
-    for (size_t i = 0; i < pending_clear_texs.size(); i++) {
+    for (size_t i = pending_clear_texs.size(); i-- > 0;) {
         if (pending_clear_texs[i] == t) {
             pending_clear_texs[i] = pending_clear_texs.back();
             pending_clear_texs.pop_back();
@@ -872,21 +920,24 @@ bool Bo3MetalContext::has_clear_overlap(Bo3MetalTexture *t, const Bo3SubRange &r
     return false;
 }
 
-// Encode a minimal clear pass for every deferred clear of `t` overlapping `filter` (all when null),
-// in D3D11 order BEFORE whatever reads / partially writes the texture next.
+static bool same_clear_value(const Bo3TexPendingClear &a, const Bo3TexPendingClear &b) {
+    if (a.is_color != b.is_color || a.aspects != b.aspects) return false;
+    if (a.is_color) return a.fmt == b.fmt && memcmp(a.color, b.color, sizeof(a.color)) == 0;
+    return a.stencil == b.stencil && memcmp(&a.depth, &b.depth, sizeof(a.depth)) == 0;
+}
+
+// Partition in place. The list holds a COM reference until unlist_if_clean,
+// and record_clear guarantees at most one operation per mip and slice.
 void Bo3MetalContext::materialize_clears(Bo3MetalTexture *t, const Bo3SubRange *filter) {
-    if (!t || t->pending_clears.empty()) return;
-    std::vector<Bo3TexPendingClear> todo;
-    for (size_t i = 0; i < t->pending_clears.size();) {
-        if (!filter || views_overlap(*filter, clear_entry_range(t, t->pending_clears[i]))) {
-            todo.push_back(t->pending_clears[i]);
-            t->pending_clears[i] = t->pending_clears.back();
-            t->pending_clears.pop_back();
-        } else {
-            i++;
-        }
+    if (!t) return;
+    auto &pending = t->pending_clears;
+    auto first = pending.begin();
+    if (filter) {
+        first = std::partition(first, pending.end(), [&](const auto &e) {
+            return !views_overlap(*filter, clear_entry_range(t, e));
+        });
     }
-    if (!todo.empty()) {
+    if (first != pending.end()) {
         id<MTLTexture> base = t->current_mtl_texture();
         if (base) {
             end_active_encoder(SPLIT_CLR);
@@ -897,11 +948,25 @@ void Bo3MetalContext::materialize_clears(Bo3MetalTexture *t, const Bo3SubRange *
             else if (base.textureType == MTLTextureTypeCubeArray) total_sl *= 6u;
             const bool has_st = base.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
             bool any_encoded = false;
-            for (const auto &e : todo) {
+            const bool array = base.textureType == MTLTextureType2DArray;
+            if (array && pending.end() - first > 1) {
+                std::sort(first, pending.end(), [](const auto &a, const auto &b) {
+                    return a.mip != b.mip ? a.mip < b.mip : a.slice < b.slice;
+                });
+            }
+            for (auto it = first; it != pending.end();) {
+                const auto &e = *it++;
                 if (e.mip >= base.mipmapLevelCount) continue;
                 const uint32_t max_sl = is3d ? std::max(1u, (uint32_t)base.depth >> e.mip) : total_sl;
                 if (e.slice >= max_sl) continue;
+                uint32_t layers = 1;
+                while (array && it != pending.end() && it->mip == e.mip && it->slice < max_sl &&
+                       it->slice == e.slice + layers && same_clear_value(e, *it)) {
+                    ++it;
+                    ++layers;
+                }
                 MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                if (layers > 1) rpd.renderTargetArrayLength = layers;
                 if (e.is_color) {
                     id<MTLTexture> ct = base;
                     if (e.fmt != base.pixelFormat && bo3_mtl_can_view_as(base.pixelFormat, base.usage, e.fmt)) {
@@ -943,19 +1008,19 @@ void Bo3MetalContext::materialize_clears(Bo3MetalTexture *t, const Bo3SubRange *
                 if (!enc) continue;
                 any_encoded = true;
                 pass_splits++;
-                if (perf_on) { perf_account_pass(rpd); perf_clr_materialized++; }
+                if (perf_on) { perf_account_pass(rpd); perf_clr_materialized += layers; }
                 [enc endEncoding];
             }
             if (any_encoded) touch(&t->res);
         }
+        pending.erase(first, pending.end());
     }
     unlist_if_clean(t);
 }
 
 void Bo3MetalContext::materialize_all_clears() {
-    if (pending_clear_texs.empty()) return;
-    std::vector<Bo3MetalTexture *> list = pending_clear_texs; // materialize_clears() edits the list
-    for (Bo3MetalTexture *t : list) materialize_clears(t, nullptr);
+    // A full drain removes the last entry on every iteration.
+    while (!pending_clear_texs.empty()) materialize_clears(pending_clear_texs.back(), nullptr);
 }
 
 // The range is about to be fully overwritten (copy / upload / resolve / UAV clear destination):
@@ -1158,6 +1223,7 @@ void Bo3MetalContext::encode_buffer_copy(id<MTLBuffer> sbuf, uint64_t soff,
         [blit_enc copyFromBuffer:sbuf sourceOffset:soff toBuffer:dbuf destinationOffset:doff size:sz];
     } else {
         // Safe unaligned (<4B or non-4B-aligned) GPU-ordered copy via compute kernel
+        join_pipeline_job(clear_job);
         ensure_clear_uav_psos();
         if (byte_copy_pso && soff <= 0xffffffffULL && doff <= 0xffffffffULL && sz <= 0xffffffffULL) {
             struct { uint32_t s, d, n, pad; } p = { (uint32_t)soff, (uint32_t)doff, (uint32_t)sz, 0 };
@@ -1214,6 +1280,8 @@ void Bo3MetalContext::ensure_cmd_buf() {
 }
 
 void Bo3MetalContext::reset_enc_state_cache() {
+    vs_cache = {};
+    ps_cache = {};
     enc_pso = nil;
     enc_dss = nil;
     enc_stencil_ref = 0;
@@ -1377,6 +1445,32 @@ static id<MTLTexture> resolve_rtv_mtl_texture(Bo3MetalRTV *rtv) {
     return mt;
 }
 
+// Metal fixes the raster extent when an attachmentless encoder is created.
+// Use the same calculation for creation and reuse, including buffer-only UAVs.
+static bool uav_pass_size(const Bo3MetalContext *c, uint32_t &w, uint32_t &h) {
+    const auto &vp = c->viewports[0];
+    bool found = false;
+    for (auto *uav : c->om_uavs) {
+        if (!uav) continue;
+        found = true;
+        if (c->viewport_count && vp.Width > 0 && vp.Height > 0) {
+            auto extent = [](float edge) {
+                return (uint32_t)std::ceil(std::min(16384.f, std::max(1.f, edge)));
+            };
+            w = extent(vp.TopLeftX + vp.Width);
+            h = extent(vp.TopLeftY + vp.Height);
+            return true;
+        }
+        if (!uav->is_buffer && uav->mtl_tex) {
+            w = std::clamp((uint32_t)uav->mtl_tex.width, 1u, 16384u);
+            h = std::clamp((uint32_t)uav->mtl_tex.height, 1u, 16384u);
+            return true;
+        }
+    }
+    w = h = 1;
+    return found;
+}
+
 static bool same_render_targets(Bo3MetalContext *c) {
     if (c->active_rtv_count != c->rtv_count) return false;
     bool has_att = false;
@@ -1401,34 +1495,28 @@ static bool same_render_targets(Bo3MetalContext *c) {
     }
     if (c->active_ds_tex != want_ds || c->active_ds_lvl != wdl || c->active_ds_sl != wds ||
         c->active_ds_arr_sz != wda || c->active_ds_flags != wdf) return false;
-    if (c->active_uav_only != (!has_att)) return false;
-    return true;
+    if (has_att) return !c->active_uav_only;
+    uint32_t w, h;
+    return c->active_uav_only && uav_pass_size(c, w, h) && w == c->pass_w && h == c->pass_h;
 }
 
-bool Bo3MetalContext::scissor_is_empty() const {
-    if (!rs_state || !rs_state->desc.ScissorEnable || scissor_count == 0 || pass_w == 0 || pass_h == 0) return false;
-    int32_t x0 = std::clamp(scissors[0].left,   0, (int32_t)pass_w);
-    int32_t y0 = std::clamp(scissors[0].top,    0, (int32_t)pass_h);
-    int32_t x1 = std::clamp(scissors[0].right,  x0, (int32_t)pass_w);
-    int32_t y1 = std::clamp(scissors[0].bottom, y0, (int32_t)pass_h);
-    return (x1 <= x0 || y1 <= y0);
+MTLScissorRect Bo3MetalContext::clipped_scissor() const {
+    if (!rs_state || !rs_state->desc.ScissorEnable) return {0, 0, pass_w, pass_h};
+    // D3D11 defaults to an empty rectangle when scissoring is enabled.
+    if (!scissor_count) return {};
+    const auto &rect = scissors[0];
+    int32_t x0 = std::clamp(rect.left,   0, (int32_t)pass_w);
+    int32_t y0 = std::clamp(rect.top,    0, (int32_t)pass_h);
+    int32_t x1 = std::clamp(rect.right,  x0, (int32_t)pass_w);
+    int32_t y1 = std::clamp(rect.bottom, y0, (int32_t)pass_h);
+    return {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
 }
 
 void Bo3MetalContext::apply_live_scissor() {
-    if (enc_mode != ENC_RENDER || !render_enc || pass_w == 0 || pass_h == 0) return;
-    if (rs_state && rs_state->desc.ScissorEnable && scissor_count > 0) {
-        int32_t x0 = std::clamp(scissors[0].left,   0, (int32_t)pass_w);
-        int32_t y0 = std::clamp(scissors[0].top,    0, (int32_t)pass_h);
-        int32_t x1 = std::clamp(scissors[0].right,  x0, (int32_t)pass_w);
-        int32_t y1 = std::clamp(scissors[0].bottom, y0, (int32_t)pass_h);
-        if (x1 > x0 && y1 > y0) {
-            MTLScissorRect sr = { (NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0) };
-            [render_enc setScissorRect:sr];
-        }
-    } else {
-        MTLScissorRect sr = { 0, 0, (NSUInteger)pass_w, (NSUInteger)pass_h };
-        [render_enc setScissorRect:sr];
-    }
+    if (enc_mode != ENC_RENDER || !render_enc) return;
+    const auto rect = clipped_scissor();
+    active_scissor_empty = !rect.width || !rect.height;
+    if (!active_scissor_empty) [render_enc setScissorRect:rect];
 }
 
 // Deferred clear (A1b) on any currently ACTIVE attachment subresource of the open render pass?
@@ -1454,13 +1542,28 @@ static bool active_attachments_pending(const Bo3MetalContext *c) {
     return false;
 }
 
+// A Metal load action applies to all attached layers. record_clear keeps at
+// most one entry per mip/slice, so a full count proves there are no gaps.
+static bool uniform_clear(const Bo3MetalTexture *t, const Bo3SubRange &r) {
+    const Bo3TexPendingClear *first = nullptr;
+    uint32_t count = 0;
+    for (const auto &e : t->pending_clears) {
+        if (e.mip != r.mip0 || e.slice < r.sl0 || e.slice - r.sl0 >= r.sl_cnt) continue;
+        ++count;
+        if (!first) { first = &e; continue; }
+        if (!same_clear_value(*first, e)) return false;
+    }
+    return count == r.sl_cnt;
+}
+
 bool Bo3MetalContext::ensure_render_pass() {
     // TBDR optimization: keep the open render pass while the bound targets are unchanged.
     // A5: om_dirty == false means nothing touched the OM bindings since this pass was validated
     // (deferred clears on an active attachment always end the pass, see ClearRenderTargetView).
     if (enc_mode == ENC_RENDER && render_enc) {
         if (!om_dirty) return true;
-        if (same_render_targets(this) && !active_attachments_pending(this)) {
+        // A new pass makes UAV writes of pixel shaders visible to the draws that follow.
+        if (!pass_has_frag_uav_write && same_render_targets(this) && !active_attachments_pending(this)) {
             om_dirty = false;
             return true;
         }
@@ -1490,7 +1593,7 @@ bool Bo3MetalContext::ensure_render_pass() {
     }
 
     // A1b: deferred clears on the subresources about to be attached either fold into the load action
-    // below (exact single-layer subresource, same view format) or are materialized right now.
+    // below (matching format and identical values on all layers) or are materialized right now.
     if (!pending_clear_texs.empty()) {
         for (uint32_t i = 0; i < rtv_count && i < 8; i++) {
             Bo3MetalRTV *rtv = rtvs[i];
@@ -1506,7 +1609,8 @@ bool Bo3MetalContext::ensure_render_pass() {
             if (!has_clear_overlap(t, r)) continue;
             int idx = find_clear(t, rtv->mip_slice, rtv->array_slice);
             id<MTLTexture> mt = resolve_rtv_mtl_texture(rtv);
-            const bool foldable = idx >= 0 && !any_layered && mt &&
+            const bool foldable = idx >= 0 && mt && !(is3d && any_layered) && // would clear more slices than asked
+                                  (r.sl_cnt == 1 || uniform_clear(t, r)) &&
                                   t->pending_clears[(size_t)idx].is_color &&
                                   t->pending_clears[(size_t)idx].fmt == mt.pixelFormat;
             if (!foldable) materialize_clears(t, &r);
@@ -1517,7 +1621,7 @@ bool Bo3MetalContext::ensure_render_pass() {
                 Bo3SubRange r;
                 r.res = &t->res; r.mip0 = dsv->mip_slice; r.mip_cnt = 1;
                 r.sl0 = dsv->array_slice; r.sl_cnt = std::max(1u, min_layers);
-                materialize_clears(t, &r);
+                if (!uniform_clear(t, r)) materialize_clears(t, &r);
             }
         }
     }
@@ -1531,7 +1635,7 @@ bool Bo3MetalContext::ensure_render_pass() {
     MTLPixelFormat new_rt_fmt[8] = {MTLPixelFormatInvalid};
     Bo3MetalTexture *new_rt_res[8] = {nullptr};
     // Folded deferred clears, removed only once the encoder exists (never lose a clear)
-    struct Fold { Bo3MetalTexture *t; uint32_t mip, slice; uint8_t aspects; };
+    struct Fold { Bo3MetalTexture *t; uint32_t mip, slice, count; uint8_t aspects; };
     Fold folds[9];
     uint32_t n_folds = 0;
     const uint32_t layers = (any_layered && min_layers >= 1) ? min_layers : 1u;
@@ -1555,7 +1659,7 @@ bool Bo3MetalContext::ensure_render_pass() {
             const Bo3TexPendingClear &e = t->pending_clears[(size_t)idx];
             ca.loadAction = MTLLoadActionClear;
             ca.clearColor = MTLClearColorMake(e.color[0], e.color[1], e.color[2], e.color[3]);
-            folds[n_folds++] = Fold{t, e.mip, e.slice, BO3_ASPECT_ALL};
+            folds[n_folds++] = Fold{t, e.mip, e.slice, mt.textureType == MTLTextureType3D ? 1u : layers, BO3_ASPECT_ALL};
         } else {
             ca.loadAction = MTLLoadActionLoad;
         }
@@ -1611,7 +1715,7 @@ bool Bo3MetalContext::ensure_render_pass() {
                 }
                 rpd.stencilAttachment.storeAction = MTLStoreActionUnknown;
             }
-            if (folded) folds[n_folds++] = Fold{dtex, dsv->mip_slice, dsv->array_slice, folded};
+            if (folded) folds[n_folds++] = Fold{dtex, dsv->mip_slice, dsv->array_slice, layers, folded};
             new_ds_tex = dt;
             new_ds_res = dtex;
             new_ds_lvl = dsv->mip_slice;
@@ -1630,30 +1734,7 @@ bool Bo3MetalContext::ensure_render_pass() {
 
     // Support attachmentless UAV-only render passes (0 RTVs, no DSV, >=1 OM UAV)
     if (!has_any_att) {
-        bool has_om_uav = false;
-        uint32_t uav_w = 0, uav_h = 0;
-        for (int i = 0; i < 8; i++) {
-            if (om_uavs[i]) {
-                has_om_uav = true;
-                if (!om_uavs[i]->is_buffer && om_uavs[i]->mtl_tex && uav_w == 0) {
-                    uav_w = (uint32_t)om_uavs[i]->mtl_tex.width;
-                    uav_h = (uint32_t)om_uavs[i]->mtl_tex.height;
-                }
-            }
-        }
-        if (!has_om_uav) return false;
-        if (viewport_count > 0 && viewports[0].Width > 0 && viewports[0].Height > 0) {
-            pw = std::max(1u, (uint32_t)(viewports[0].TopLeftX + viewports[0].Width));
-            ph = std::max(1u, (uint32_t)(viewports[0].TopLeftY + viewports[0].Height));
-        } else if (uav_w > 0 && uav_h > 0) {
-            pw = uav_w;
-            ph = uav_h;
-        } else {
-            pw = 1;
-            ph = 1;
-        }
-        pw = std::clamp(pw, 1u, 16384u);
-        ph = std::clamp(ph, 1u, 16384u);
+        if (!uav_pass_size(this, pw, ph)) return false;
         rpd.renderTargetWidth = pw;
         rpd.renderTargetHeight = ph;
         rpd.defaultRasterSampleCount = 1;
@@ -1675,6 +1756,16 @@ bool Bo3MetalContext::ensure_render_pass() {
     // (Every folded texture is bound through an RTV/DSV that holds a ref, so it stays alive.)
     for (uint32_t k = 0; k < n_folds; k++) {
         Bo3MetalTexture *t = folds[k].t;
+        if (folds[k].count > 1) {
+            Bo3SubRange r;
+            r.res = &t->res;
+            r.mip0 = folds[k].mip; r.mip_cnt = 1;
+            r.sl0 = folds[k].slice; r.sl_cnt = folds[k].count;
+            r.aspect = folds[k].aspects;
+            drop_clears(t, r);
+            if (perf_on) perf_clr_folded += r.sl_cnt;
+            continue;
+        }
         int idx = find_clear(t, folds[k].mip, folds[k].slice);
         if (idx < 0) continue;
         Bo3TexPendingClear &e = t->pending_clears[(size_t)idx];
@@ -1817,8 +1908,8 @@ static MTLVertexFormat reconcile_vertex_attr_format(MTLVertexFormat il_fmt, MTLV
 }
 
 id<MTLRenderPipelineState> Bo3MetalContext::get_or_build_pso() {
-    if (!vs || !bo3_shader_ensure_compiled(vs) || !vs->mtl_fn) return nil;
-    if (ps && !bo3_shader_ensure_compiled(ps)) return nil;
+    // prepare_draw already compiled both shaders before checking UAV hazards.
+    if (!vs || !vs->mtl_fn) return nil;
     // A5 fast path: nothing feeding the PSO key changed since the last successful lookup
     // (pso_dirty is raised by VS/PS/IL/blend/VB-stride changes and by every new render pass).
     if (!pso_dirty && last_pso_valid) {
@@ -1849,12 +1940,9 @@ id<MTLRenderPipelineState> Bo3MetalContext::get_or_build_pso() {
         if (sc > key.sample_count) key.sample_count = sc;
     }
     // Only hash vb_strides for input slots actually referenced by input_layout (prevents PSO bloat!)
-    if (input_layout) {
-        for (const auto &el : input_layout->elements) {
-            if (el.attr_index >= 0 && el.attr_index < 31 && el.input_slot < 16) {
-                key.vb_strides[el.input_slot] = vb_strides[el.input_slot];
-            }
-        }
+    for (unsigned slots = input_layout ? input_layout->slot_mask : 0; slots; slots &= slots - 1) {
+        unsigned slot = __builtin_ctz(slots);
+        key.vb_strides[slot] = vb_strides[slot];
     }
 
     // Same key as the last draw (e.g. a new pass with identical formats): skip FNV + map lookup
@@ -2035,9 +2123,13 @@ id<MTLRenderPipelineState> Bo3MetalContext::get_or_build_pso() {
             // Apple M4 / macOS 27 (serialize fails or writes a corrupt segment): only pipelines whose
             // SELECTED stages are runtime-compiled MSL 3.2 (translated primaries or fallbacks) persist.
             const bool allow_archive = !vsel.from_generic && !(use_ps && psel.from_generic);
-            pso = bo3_pso_create_render(device->mtl_dev, build_desc(vsel, use_ps ? &psel : nullptr), &err,
-                                        allow_archive);
-            if (pso) { used = a; break; }
+            MTLRenderPipelineDescriptor *desc = build_desc(vsel, use_ps ? &psel : nullptr);
+            pso = bo3_pso_create_render(device->mtl_dev, desc, &err, allow_archive);
+            if (pso) {
+                if (use_ps) bo3_pipeline_learn(ps, desc);
+                used = a;
+                break;
+            }
             // Rare DXBC VS/PS signature mismatch (e.g. VS outputs float4 while PS declares uint4 on
             // TEXCOORD0): append a force_float4_varyings attempt for both sides (once).
             if (!float4_tried && use_ps && err && [err.localizedDescription containsString:@"mismatching"] &&
@@ -2240,9 +2332,19 @@ void Bo3MetalContext::bind_stage_resources(Bo3ShaderStage stage, const Bo3StageS
         }
     }
 
+    StageCache *cache = stage == BO3_STAGE_CS ? nullptr : (stage == BO3_STAGE_VS ? &vs_cache : &ps_cache);
+    if (cache && cache->map != &map) *cache = StageCache{&map};
+    // Constant buffers above may have been renamed. Skip the remaining work
+    // only if every input is stable and no auxiliary bindings need refreshing.
+    if (cache && cache->samplers_bound && cache->clean[0] == map.srv_mask_lo &&
+        cache->clean[1] == map.srv_mask_hi && !map.uav_mask &&
+        map.buffer_info_buf == BO3_BIND_UNUSED && map.uav_counters_buf == BO3_BIND_UNUSED &&
+        map.icb_buf == BO3_BIND_UNUSED) return;
+
     // SRVs (textures + buffer SRVs)
     uint32_t buf_info[64] = {0};
     auto handle_srv_mask = [&](uint64_t mask, int base_slot) {
+        if (cache) mask &= ~cache->clean[base_slot / 64];
         while (mask) {
             int bit = __builtin_ctzll(mask);
             mask &= (mask - 1);
@@ -2270,6 +2372,9 @@ void Bo3MetalContext::bind_stage_resources(Bo3ShaderStage stage, const Bo3StageS
             } else {
                 if (v) touch(v->resource); // hazard/hoist tracking: this cmd_buf reads the texture
                 bind_tex(enc, resolve_srv_texture(v, map.srv_expect[s], map.srv_num_type[s]));
+                if (cache && !map.uav_mask && (!v || (!v->is_buffer && v->resource &&
+                    !reinterpret_cast<Bo3MetalTexture *>(v->resource)->is_backbuffer)))
+                    cache->clean[base_slot / 64] |= 1ull << bit;
             }
         }
     };
@@ -2277,7 +2382,9 @@ void Bo3MetalContext::bind_stage_resources(Bo3ShaderStage stage, const Bo3StageS
     handle_srv_mask(map.srv_mask_hi, 64);
 
     // Samplers + cube-sampler twins
-    uint16_t sm = map.smp_mask;
+    const bool reuse_samplers = cache && cache->samplers_bound;
+    if (cache) cache->samplers_bound = true;
+    uint16_t sm = reuse_samplers ? 0 : map.smp_mask;
     while (sm) {
         int s = __builtin_ctz(sm);
         sm &= (uint16_t)(sm - 1);
@@ -2286,7 +2393,7 @@ void Bo3MetalContext::bind_stage_resources(Bo3ShaderStage stage, const Bo3StageS
             bind_smp(mi, smps[s] ? smps[s]->mtl_smp : device->dummy_sampler);
         }
     }
-    uint16_t scm = map.smp_cube_mask;
+    uint16_t scm = reuse_samplers ? 0 : map.smp_cube_mask;
     while (scm) {
         int s = __builtin_ctz(scm);
         scm &= (uint16_t)(scm - 1);
@@ -2377,7 +2484,7 @@ static bool prepare_draw(Bo3MetalContext *c) {
     // A1b: deferred clears on anything this draw can read must land first (O(1) when none exist)
     c->materialize_srv_uav_reads(BO3_STAGE_PS);
     if (!c->ensure_render_pass()) return false;
-    if (c->scissor_is_empty()) return false;
+    if (c->active_scissor_empty) return false;
     id<MTLRenderPipelineState> pso = c->get_or_build_pso();
     if (!pso) return false;
     c->enc_set_pso(pso);
@@ -2395,15 +2502,10 @@ static bool prepare_draw(Bo3MetalContext *c) {
     if (ps_uav) c->pass_has_frag_uav_write = true;
 
     // Bind vertex buffers at buffer(30 - slot)
-    uint32_t bound_mask = 0;
-    uint32_t covered_attr_mask = 0;
+    const uint32_t covered_attr_mask = c->input_layout ? c->input_layout->attr_mask : 0;
     if (c->input_layout) {
-        for (const auto &el : c->input_layout->elements) {
-            if (el.attr_index < 0 || el.attr_index >= 31 || el.input_slot >= 16) continue;
-            covered_attr_mask |= (1u << el.attr_index);
-            uint32_t slot = el.input_slot;
-            if (bound_mask & (1u << slot)) continue;
-            bound_mask |= (1u << slot);
+        for (unsigned slots = c->input_layout->slot_mask; slots; slots &= slots - 1) {
+            unsigned slot = __builtin_ctz(slots);
             Bo3MetalBuffer *vb = c->vbs[slot];
             if (vb) {
                 c->touch_buf(vb);
@@ -2570,11 +2672,16 @@ void bo3_context_set_perf_active(Bo3MetalContext *c, bool active) {
             Bo3PsoCacheStats ps = {};
             bo3_pso_cache_get_stats(&ps);
             c->perf_win_frames = 0;
+            c->last_present_ticks = 0;
+            c->interval_count = 0;
             c->perf_base_passes = c->pass_splits;
             c->perf_base_draws = c->draw_calls;
             c->perf_base_dispatches = c->dispatch_calls;
             c->perf_base_skips = c->enc_state_skips;
             c->perf_base_pso_builds = ps.pso_builds;
+            c->perf_win_worst_ticks = 0;
+            c->perf_win_hitch25 = c->perf_win_hitch50 = 0;
+            bo3_shader_stall_take(&c->perf_stall_base);
             c->perf_load_bytes = 0;
             c->perf_store_bytes = 0;
             c->perf_cpu_ticks.store(0, std::memory_order_relaxed);
@@ -2647,10 +2754,35 @@ static void perf_collect_window_locked(Bo3MetalContext *c, Bo3PerfSnapshot *out,
     if (ps_out) *ps_out = ps;
 }
 
+// Successful CPU Present intervals include pacing. The slowest ten intervals
+// in each complete 1,000-interval window define the 1% low.
+static double present_low_fps(uint64_t (&intervals)[1000]) {
+    std::nth_element(intervals, intervals + 990, intervals + 1000);
+    uint64_t slow_ticks = 0;
+    for (unsigned i = 990; i < 1000; ++i) slow_ticks += intervals[i];
+    return slow_ticks ? 10000.0 / perf_ticks_to_ms(slow_ticks) : 0;
+}
+
 void bo3_context_perf_on_present(Bo3MetalContext *c, uint64_t frame_index) {
     if (!c || !c->perf_on_scope.load(std::memory_order_relaxed)) return;
     os_unfair_lock_lock(&c->lock);
     if (!c->perf_on) { os_unfair_lock_unlock(&c->lock); return; }
+    const uint64_t now = mach_absolute_time();
+    if (c->last_present_ticks) {
+        const uint64_t interval = now - c->last_present_ticks;
+        if (interval > c->perf_win_worst_ticks) c->perf_win_worst_ticks = interval;
+        const double interval_ms = perf_ticks_to_ms(interval);
+        if (interval_ms >= 25.0) c->perf_win_hitch25++;
+        if (interval_ms >= 50.0) c->perf_win_hitch50++;
+        c->present_intervals[c->interval_count++] = interval;
+        if (c->interval_count == 1000) {
+            const double low = present_low_fps(c->present_intervals);
+            c->interval_count = 0;
+            fprintf(stderr, "[m5-perf] frame=%llu present_intervals=1000 one_percent_low_fps=%.2f\n",
+                    (unsigned long long)frame_index, low);
+        }
+    }
+    c->last_present_ticks = now;
     c->perf_win_frames++;
     if (frame_index == 0 || (frame_index % 120) != 0) {
         os_unfair_lock_unlock(&c->lock);
@@ -2659,7 +2791,23 @@ void bo3_context_perf_on_present(Bo3MetalContext *c, uint64_t frame_index) {
     Bo3PerfSnapshot snap = {};
     Bo3PsoCacheStats ps = {};
     perf_collect_window_locked(c, &snap, &ps);
+    Bo3ShaderStallStats st = {};
+    bo3_shader_stall_take(&st);
+    const Bo3ShaderStallStats base = c->perf_stall_base;
+    c->perf_stall_base = st;
+    const double worst_ms = perf_ticks_to_ms(c->perf_win_worst_ticks);
+    const uint32_t hitch25 = c->perf_win_hitch25, hitch50 = c->perf_win_hitch50;
+    c->perf_win_worst_ticks = 0;
+    c->perf_win_hitch25 = c->perf_win_hitch50 = 0;
     os_unfair_lock_unlock(&c->lock);
+    fprintf(stderr, "[m5-stall] frame=%llu window: shader_ms=%.2f shaders=%llu pso_ms=%.2f psos=%llu "
+                    "max_block_ms=%.2f | worst_frame_ms=%.2f frames_25ms=%u frames_50ms=%u | "
+                    "prewarm queued=%llu done=%llu skipped=%llu pipelines=%llu\n",
+            (unsigned long long)frame_index, (double)(st.shader_ns - base.shader_ns) / 1e6,
+            (unsigned long long)(st.shader_count - base.shader_count), (double)(st.pso_ns - base.pso_ns) / 1e6,
+            (unsigned long long)(st.pso_count - base.pso_count), (double)st.max_ns / 1e6, worst_ms, hitch25,
+            hitch50, (unsigned long long)st.prewarm_queued, (unsigned long long)st.prewarm_done,
+            (unsigned long long)st.prewarm_skipped, (unsigned long long)st.prewarm_pipelines);
     fprintf(stderr, "[m5-perf] frame=%llu avg/frame over %llu: gpu_ms=%.3f cpu_encode_ms=%.3f passes=%.1f draws=%.1f "
                     "dispatches=%.1f tbdr_load_mb=%.2f tbdr_store_mb=%.2f | window: pso_builds=%llu "
                     "enc_state_skips=%llu | archive_hits=%llu refl_disk_hits=%llu\n",
@@ -3094,8 +3242,9 @@ uint32_t bo3_context_present_flush(Bo3MetalContext *c, Bo3MetalSwapChain *sc,
             MTLPixelFormat linear_pf = (bb.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB)
                                        ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
             if (bo3_mtl_can_view_as(bb.pixelFormat, bb.usage, linear_pf)) {
-                id<MTLTexture> v = [bb newTextureViewWithPixelFormat:linear_pf];
-                if (v) src_bb = v;
+                if (sc->linear_view.parentTexture != bb)
+                    sc->linear_view = [bb newTextureViewWithPixelFormat:linear_pf];
+                if (sc->linear_view) src_bb = sc->linear_view;
             }
         }
         id<MTLTexture> dtex = drawable.texture;
@@ -3112,6 +3261,10 @@ uint32_t bo3_context_present_flush(Bo3MetalContext *c, Bo3MetalSwapChain *sc,
             [blit endEncoding];
         } else {
             // Format/scale-converting fullscreen triangle blit into CAMetalDrawable
+            if (!c->join_pipeline_job(c->present_job, do_not_wait)) {
+                os_unfair_lock_unlock(&c->lock);
+                return rollback_and_busy();
+            }
             id<MTLRenderPipelineState> pso = ensure_blit_present_pso(c);
             if (pso) {
                 MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -3198,18 +3351,21 @@ void bo3_context_push_debug_marker(Bo3MetalContext *c, const char *name) {
 // ID3D11DeviceContext COM Methods (Windows exact vtable slots 7..114)
 // =========================================================================
 
-// Helper macro to replace array of COM pointers safely
+// Return whether any retained slot changed so callers can preserve encoder state.
 template <typename T>
-static void set_obj_array(T **dst, uint32_t start, uint32_t count, uint32_t cap, T *const *src) {
-    if (start >= cap) return;
-    uint32_t end = std::min(start + count, cap);
+static bool set_obj_array(T **dst, uint32_t start, uint32_t count, uint32_t cap, T *const *src) {
+    if (start >= cap) return false;
+    uint32_t end = start + std::min(count, cap - start);
+    bool changed = false;
     for (uint32_t i = start; i < end; i++) {
         T *nw = src ? src[i - start] : nullptr;
         if (dst[i] == nw) continue; // A5: unchanged slot -> no AddRef/Release churn
         if (nw) ((Bo3ComBase *)nw)->add_ref();
         if (dst[i]) ((Bo3ComBase *)dst[i])->release();
         dst[i] = nw;
+        changed = true;
     }
+    return changed;
 }
 
 // D3D11 *SetShaderResources contract: an incoming SRV whose subresource range overlaps a bound
@@ -3218,13 +3374,11 @@ static void set_srvs_checked(Bo3MetalContext *c, Bo3MetalSRV **dst, uint32_t sta
                              Bo3MetalSRV *const *srvs) {
     if (start >= 128) return;
     count = std::min(count, 128u - start);
-    if (!srvs) {
-        set_obj_array(dst, start, count, 128, srvs);
-        return;
-    }
-    Bo3MetalSRV *filtered[128];
     for (uint32_t i = 0; i < count; i++) {
-        Bo3MetalSRV *v = srvs[i];
+        Bo3MetalSRV *v = srvs ? srvs[i] : nullptr;
+        // Output setters evict overlapping inputs under this same context lock.
+        // An unchanged slot therefore already passed the hazard check.
+        if (dst[start + i] == v) continue;
         if (v && c->srv_conflicts_with_outputs(v)) {
             static std::atomic<int> warn{0};
             if (warn.fetch_add(1, std::memory_order_relaxed) < 10) {
@@ -3232,11 +3386,11 @@ static void set_srvs_checked(Bo3MetalContext *c, Bo3MetalSRV **dst, uint32_t sta
                         start + i);
                 fflush(stderr);
             }
+            if (!dst[start + i]) continue;
             v = nullptr;
         }
-        filtered[i] = v;
+        c->replace_srv(dst, start + i, v);
     }
-    set_obj_array(dst, start, count, 128, (Bo3MetalSRV *const *)filtered);
 }
 
 // slot 7: VSSetConstantBuffers
@@ -3270,6 +3424,7 @@ static SHIM_DEF(ctx_ps_set_shader) {
     if (c->ps != s) {
         if (s) s->com.add_ref();
         if (c->ps) c->ps->com.release();
+        c->ps_cache = {};
         c->ps = s;
         c->pso_dirty = true;
     }
@@ -3281,7 +3436,8 @@ static SHIM_DEF(ctx_ps_set_samplers) {
     SHIM_UNUSED_ALL();
     Bo3MetalContext *c = (Bo3MetalContext *)rdi;
     os_unfair_lock_lock(&c->lock);
-    set_obj_array(c->ps_smp, (uint32_t)rsi, (uint32_t)rdx, 16, (Bo3MetalSamplerState *const *)rcx);
+    if (set_obj_array(c->ps_smp, (uint32_t)rsi, (uint32_t)rdx, 16, (Bo3MetalSamplerState *const *)rcx))
+        c->ps_cache.samplers_bound = false;
     os_unfair_lock_unlock(&c->lock);
     return ret_void();
 }
@@ -3294,6 +3450,7 @@ static SHIM_DEF(ctx_vs_set_shader) {
     if (c->vs != s) {
         if (s) s->com.add_ref();
         if (c->vs) c->vs->com.release();
+        c->vs_cache = {};
         c->vs = s;
         c->pso_dirty = true;
     }
@@ -3671,9 +3828,11 @@ static SHIM_DEF(ctx_ia_set_ib) {
     uint32_t fmt = (uint32_t)rdx;
     uint32_t off = (uint32_t)rcx;
     os_unfair_lock_lock(&c->lock);
-    if (ib) ib->res.com.add_ref();
-    if (c->ib) c->ib->res.com.release();
-    c->ib = ib;
+    if (c->ib != ib) {
+        if (ib) ib->res.com.add_ref();
+        if (c->ib) c->ib->res.com.release();
+        c->ib = ib;
+    }
     c->ib_type = (fmt == 42u /* R32_UINT */) ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
     c->ib_offset = off;
     os_unfair_lock_unlock(&c->lock);
@@ -3763,7 +3922,8 @@ static SHIM_DEF(ctx_vs_set_samplers) {
     SHIM_UNUSED_ALL();
     Bo3MetalContext *c = (Bo3MetalContext *)rdi;
     os_unfair_lock_lock(&c->lock);
-    set_obj_array(c->vs_smp, (uint32_t)rsi, (uint32_t)rdx, 16, (Bo3MetalSamplerState *const *)rcx);
+    if (set_obj_array(c->vs_smp, (uint32_t)rsi, (uint32_t)rdx, 16, (Bo3MetalSamplerState *const *)rcx))
+        c->vs_cache.samplers_bound = false;
     os_unfair_lock_unlock(&c->lock);
     return ret_void();
 }
@@ -3865,9 +4025,14 @@ static SHIM_DEF(ctx_get_data) {
 // range actually overlaps an incoming RTV or WRITABLE DSV aspect are unbound (read-only DSV aspects
 // may stay bound as SRVs, other mips/slices of the same texture stay bound).
 static void bind_om_targets(Bo3MetalContext *c, uint32_t n, Bo3MetalRTV *const *rtvs, Bo3MetalDSV *dsv) {
+    // Rebinding the same view cannot introduce a new overlap. Other input
+    // and output setters have already resolved conflicts with retained views.
+    if (c->rtv_count != n) c->om_dirty = true;
     c->rtv_count = n;
     for (uint32_t i = 0; i < 8; i++) {
         Bo3MetalRTV *nw = (i < n && rtvs) ? rtvs[i] : nullptr;
+        if (nw == c->rtvs[i]) continue;
+        c->om_dirty = true;
         if (nw) {
             nw->com.add_ref();
             if (nw->resource) {
@@ -3879,6 +4044,7 @@ static void bind_om_targets(Bo3MetalContext *c, uint32_t n, Bo3MetalRTV *const *
         if (c->rtvs[i]) c->rtvs[i]->com.release();
         c->rtvs[i] = nw;
     }
+    if (dsv == c->dsv) return;
     c->om_dirty = true;
     if (dsv) {
         dsv->com.add_ref();
@@ -3903,7 +4069,11 @@ static SHIM_DEF(ctx_om_set_rts) {
     // A1b: no clear flush here: deferred clears live on the textures and fold into the next pass
     // D3D11: OMSetRenderTargets clears all OM-bound UAVs
     for (int i = 0; i < 8; i++) {
-        if (c->om_uavs[i]) { c->om_uavs[i]->com.release(); c->om_uavs[i] = nullptr; }
+        if (c->om_uavs[i]) {
+            c->om_uavs[i]->com.release();
+            c->om_uavs[i] = nullptr;
+            c->om_dirty = true;
+        }
     }
     bind_om_targets(c, n, rtvs, dsv);
     os_unfair_lock_unlock(&c->lock);
@@ -3996,9 +4166,11 @@ static SHIM_DEF(ctx_om_set_ds) {
     Bo3MetalDepthStencilState *ds = (Bo3MetalDepthStencilState *)rsi;
     uint32_t sref = (uint32_t)rdx;
     os_unfair_lock_lock(&c->lock);
-    if (ds) ds->com.add_ref();
-    if (c->ds_state) c->ds_state->com.release();
-    c->ds_state = ds;
+    if (c->ds_state != ds) {
+        if (ds) ds->com.add_ref();
+        if (c->ds_state) c->ds_state->com.release();
+        c->ds_state = ds;
+    }
     c->stencil_ref = sref;
     if (c->enc_mode == ENC_RENDER && c->render_enc) {
         c->enc_set_dss(c->select_active_dss(), sref);
@@ -4088,6 +4260,26 @@ static void sync_uav_counters_after_cs(Bo3MetalContext *c) {
         }
     }
 }
+// The bound compute shader's pipeline, normally built along with the shader. One that cannot be built must
+// not be tried at every dispatch, which would also keep the background shader preparation waiting, so the
+// pause between tries doubles.
+static id<MTLComputePipelineState> compute_pipeline(Bo3MetalContext *c) {
+    Bo3MetalShader *cs = c->cs;
+    if (!cs || !bo3_shader_ensure_compiled(cs) || !cs->mtl_fn) return nil;
+    if (!cs->cs_pso && cs->cs_pso_skip) {
+        cs->cs_pso_skip--;
+    } else if (!cs->cs_pso) {
+        NSError *err = nil;
+        cs->cs_pso = bo3_pso_create_compute(c->device->mtl_dev, cs->mtl_fn, &err, !cs->from_generic_metallib);
+        if (!cs->cs_pso) {
+            fprintf(stderr, "[metal-pso] Build FAILED cs=%s: %s\n", cs->name.c_str(),
+                    err.localizedDescription.UTF8String ?: "unknown error");
+            cs->cs_pso_skip = cs->cs_pso_pause;
+            cs->cs_pso_pause = cs->cs_pso_pause ? std::min(cs->cs_pso_pause * 2, 16384) : 1;
+        }
+    }
+    return cs->cs_pso;
+}
 // slot 41: Dispatch(ThreadGroupCountX, Y, Z)
 static SHIM_DEF(ctx_dispatch) {
     SHIM_UNUSED_ALL();
@@ -4097,26 +4289,19 @@ static SHIM_DEF(ctx_dispatch) {
     uint32_t gx = (uint32_t)rsi, gy = (uint32_t)rdx, gz = (uint32_t)rcx;
     if (gx == 0 || gy == 0 || gz == 0) return ret_void();
     os_unfair_lock_lock(&c->lock);
-    if (c->cs && bo3_shader_ensure_compiled(c->cs) && c->cs->mtl_fn) {
-        if (!c->cs->cs_pso) {
-            NSError *err = nil;
-            c->cs->cs_pso = bo3_pso_create_compute(c->device->mtl_dev, c->cs->mtl_fn, &err,
-                                                   !c->cs->from_generic_metallib);
-        }
-        if (c->cs->cs_pso) {
-            c->materialize_srv_uav_reads(BO3_STAGE_CS);
-            sync_uav_counters_before_cs(c);
-            c->ensure_compute_encoder();
-            [c->compute_enc setComputePipelineState:c->cs->cs_pso];
-            c->bind_stage_resources(BO3_STAGE_CS, make_stage_sel(c->cs, -1));
-            uint32_t tx = std::max(1u, c->cs->bindings.cs_threads[0]);
-            uint32_t ty = std::max(1u, c->cs->bindings.cs_threads[1]);
-            uint32_t tz = std::max(1u, c->cs->bindings.cs_threads[2]);
-            [c->compute_enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
-                           threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
-            sync_uav_counters_after_cs(c);
-            c->dispatch_calls++;
-        }
+    if (id<MTLComputePipelineState> pso = compute_pipeline(c)) {
+        c->materialize_srv_uav_reads(BO3_STAGE_CS);
+        sync_uav_counters_before_cs(c);
+        c->ensure_compute_encoder();
+        [c->compute_enc setComputePipelineState:pso];
+        c->bind_stage_resources(BO3_STAGE_CS, make_stage_sel(c->cs, -1));
+        uint32_t tx = std::max(1u, c->cs->bindings.cs_threads[0]);
+        uint32_t ty = std::max(1u, c->cs->bindings.cs_threads[1]);
+        uint32_t tz = std::max(1u, c->cs->bindings.cs_threads[2]);
+        [c->compute_enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+                       threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+        sync_uav_counters_after_cs(c);
+        c->dispatch_calls++;
     }
     os_unfair_lock_unlock(&c->lock);
     return ret_void();
@@ -4132,31 +4317,25 @@ static SHIM_DEF(ctx_dispatch_indirect) {
     uint32_t off = (uint32_t)rdx;
     if (!b) return ret_void();
     os_unfair_lock_lock(&c->lock);
-    if (c->cs && bo3_shader_ensure_compiled(c->cs) && c->cs->mtl_fn) {
-        if (!c->cs->cs_pso) {
-            c->cs->cs_pso = bo3_pso_create_compute(c->device->mtl_dev, c->cs->mtl_fn, nil,
-                                                   !c->cs->from_generic_metallib);
+    if (id<MTLComputePipelineState> pso = compute_pipeline(c)) {
+        c->touch_buf(b);
+        c->materialize_srv_uav_reads(BO3_STAGE_CS);
+        sync_uav_counters_before_cs(c);
+        c->ensure_compute_encoder();
+        [c->compute_enc setComputePipelineState:pso];
+        c->bind_stage_resources(BO3_STAGE_CS, make_stage_sel(c->cs, -1));
+        uint32_t tx = std::max(1u, c->cs->bindings.cs_threads[0]);
+        uint32_t ty = std::max(1u, c->cs->bindings.cs_threads[1]);
+        uint32_t tz = std::max(1u, c->cs->bindings.cs_threads[2]);
+        id<MTLBuffer> mb = b->cur_buf();
+        uint64_t boff = b->cur_base() + off;
+        if (mb && boff + 12 <= b->cur_len()) {
+            [c->compute_enc dispatchThreadgroupsWithIndirectBuffer:mb
+                                              indirectBufferOffset:boff
+                                             threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
         }
-        if (c->cs->cs_pso) {
-            c->touch_buf(b);
-            c->materialize_srv_uav_reads(BO3_STAGE_CS);
-            sync_uav_counters_before_cs(c);
-            c->ensure_compute_encoder();
-            [c->compute_enc setComputePipelineState:c->cs->cs_pso];
-            c->bind_stage_resources(BO3_STAGE_CS, make_stage_sel(c->cs, -1));
-            uint32_t tx = std::max(1u, c->cs->bindings.cs_threads[0]);
-            uint32_t ty = std::max(1u, c->cs->bindings.cs_threads[1]);
-            uint32_t tz = std::max(1u, c->cs->bindings.cs_threads[2]);
-            id<MTLBuffer> mb = b->cur_buf();
-            uint64_t boff = b->cur_base() + off;
-            if (mb && boff + 12 <= b->cur_len()) {
-                [c->compute_enc dispatchThreadgroupsWithIndirectBuffer:mb
-                                                  indirectBufferOffset:boff
-                                                 threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
-            }
-            sync_uav_counters_after_cs(c);
-            c->dispatch_calls++;
-        }
+        sync_uav_counters_after_cs(c);
+        c->dispatch_calls++;
     }
     os_unfair_lock_unlock(&c->lock);
     return ret_void();
@@ -4200,6 +4379,16 @@ static SHIM_DEF(ctx_rs_set_state) {
     os_unfair_lock_unlock(&c->lock);
     return ret_void();
 }
+// The guest can query every slot, even though this renderer uses only the first.
+// Encoder creation reapplies the stored state when attachments change.
+template <typename T>
+static bool update_raster_array(T *dst, uint32_t &count, const T *src, uint32_t n) {
+    if (count == n && (!n || (src && memcmp(dst, src, n * sizeof(T)) == 0))) return false;
+    count = n;
+    if (n && src) memcpy(dst, src, n * sizeof(T));
+    return true;
+}
+
 // slot 44: RSSetViewports(NumViewports, pViewports)
 static SHIM_DEF(ctx_rs_set_viewports) {
     SHIM_UNUSED_ALL();
@@ -4207,9 +4396,15 @@ static SHIM_DEF(ctx_rs_set_viewports) {
     uint32_t n = std::min((uint32_t)rsi, 16u);
     const Bo3D3D11_VIEWPORT *vps = (const Bo3D3D11_VIEWPORT *)rdx;
     os_unfair_lock_lock(&c->lock);
-    c->viewport_count = n;
+    if (!update_raster_array(c->viewports, c->viewport_count, vps, n)) {
+        os_unfair_lock_unlock(&c->lock);
+        return ret_void();
+    }
+    if (c->enc_mode == ENC_RENDER && c->active_uav_only) {
+        c->om_dirty = true;
+        if (!n) [c->render_enc setViewport:MTLViewport{0, 0, (double)c->pass_w, (double)c->pass_h, 0, 1}];
+    }
     if (n && vps) {
-        memcpy(c->viewports, vps, n * sizeof(Bo3D3D11_VIEWPORT));
         if (c->enc_mode == ENC_RENDER && c->render_enc && vps[0].Width > 0 && vps[0].Height > 0) {
             MTLViewport vp = {
                 vps[0].TopLeftX, vps[0].TopLeftY, vps[0].Width, vps[0].Height,
@@ -4229,9 +4424,8 @@ static SHIM_DEF(ctx_rs_set_scissors) {
     uint32_t n = std::min((uint32_t)rsi, 16u);
     const Bo3RECT *rs = (const Bo3RECT *)rdx;
     os_unfair_lock_lock(&c->lock);
-    c->scissor_count = n;
-    if (n && rs) memcpy(c->scissors, rs, n * sizeof(Bo3RECT));
-    c->apply_live_scissor();
+    if (update_raster_array(c->scissors, c->scissor_count, rs, n))
+        c->apply_live_scissor();
     os_unfair_lock_unlock(&c->lock);
     return ret_void();
 }
@@ -5203,6 +5397,7 @@ static void do_clear_uav(Bo3MetalContext *c, Bo3MetalUAV *uav, const uint32_t uv
     if (!c || !uav) return;
     @autoreleasepool {
     os_unfair_lock_lock(&c->lock);
+    c->join_pipeline_job(c->clear_job);
     c->ensure_clear_uav_psos();
     if (uav->is_buffer && uav->resource) {
         Bo3MetalBuffer *b = (Bo3MetalBuffer *)uav->resource;
@@ -5604,20 +5799,24 @@ static SHIM_DEF(ctx_cs_set_uav) {
     uint32_t start = (uint32_t)rsi, count = (uint32_t)rdx;
     Bo3MetalUAV *const *uavs = (Bo3MetalUAV *const *)rcx;
     const uint32_t *init_counts = (const uint32_t *)r8;
+    if (start >= 64) return ret_void();
+    count = std::min(count, 64u - start);
     os_unfair_lock_lock(&c->lock);
-    if (uavs) {
-        for (uint32_t i = 0; i < count && start + i < 64; i++) {
-            if (uavs[i] && uavs[i]->resource) {
-                Bo3SubRange ur = range_of_uav(uavs[i]);
-                c->unbind_srvs_overlapping(ur);
-                c->unbind_om_overlapping(ur);
-                c->unbind_uavs_overlapping(ur, true, false);
-            }
+    for (uint32_t i = 0; i < count; i++) {
+        Bo3MetalUAV *u = uavs ? uavs[i] : nullptr;
+        const uint64_t bit = 1ull << (start + i);
+        if (u) c->cs_uav_bound |= bit;
+        else c->cs_uav_bound &= ~bit;
+        if (u && u->resource) {
+            Bo3SubRange ur = range_of_uav(u);
+            c->unbind_srvs_overlapping(ur);
+            c->unbind_om_overlapping(ur);
+            c->unbind_uavs_overlapping(ur, true, false);
         }
     }
     set_obj_array(c->cs_uav, start, count, 64, uavs);
     if (init_counts && uavs) {
-        for (uint32_t i = 0; i < count && start + i < 64; i++) {
+        for (uint32_t i = 0; i < count; i++) {
             if (uavs[i] && uavs[i]->counter_buf && init_counts[i] != 0xffffffffu) {
                 c->encode_ordered_u32_write(uavs[i]->counter_buf, 0, init_counts[i]);
             }
@@ -5680,8 +5879,10 @@ void Bo3MetalContext::clear_all_state() {
     if (cs)          { cs->com.release(); cs = nullptr; }
     release_arr(vs_cb, 14);  release_arr(ps_cb, 14);  release_arr(cs_cb, 14);
     release_arr(vs_srv, 128);release_arr(ps_srv, 128);release_arr(cs_srv, 128);
+    vs_bound = ps_bound = cs_bound = {};
     release_arr(vs_smp, 16); release_arr(ps_smp, 16); release_arr(cs_smp, 16);
     release_arr(cs_uav, 64);
+    cs_uav_bound = 0;
     for (int i = 0; i < 8; i++) {
         active_rt_tex[i] = nil;
         active_rt_lvl[i] = 0; active_rt_sl[i] = 0; active_rt_arr_sz[i] = 0;
@@ -5991,6 +6192,8 @@ static void ctx_dtor(Bo3ComBase *self) {
         }
         os_unfair_lock_unlock(&dev->ctx_lock);
     }
+    c->join_pipeline_job(c->present_job);
+    c->join_pipeline_job(c->clear_job);
     // NOTE: no flush here — completion handlers hold COM refs, so reaching refcount 0 already
     // implies every committed command buffer has completed (a flush would resurrect `c`).
     c->clear_all_state();
@@ -6005,6 +6208,14 @@ static void ctx_dtor(Bo3ComBase *self) {
     c->upload_ring.release_all();
     delete c;
     if (dev) dev->release_internal_ref();
+}
+
+static void prewarm_fixed_pipelines(Bo3MetalContext *c) {
+    auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    c->present_job = dispatch_group_create();
+    c->clear_job = dispatch_group_create();
+    dispatch_group_async(c->present_job, queue, ^{ ensure_blit_present_pso(c); });
+    dispatch_group_async(c->clear_job, queue, ^{ c->ensure_clear_uav_psos(); });
 }
 
 Bo3MetalContext *bo3_d3d11_create_context_obj(Bo3MetalDevice *dev) {
@@ -6042,6 +6253,7 @@ Bo3MetalContext *bo3_d3d11_create_context_obj(Bo3MetalDevice *dev) {
     // Apple-family GPUs reject render-encoder barriers whose afterStages include Fragment/Tile
     c->frag_barrier_ok = ![dev->mtl_dev supportsFamily:MTLGPUFamilyApple1];
     c->uav_counter_table = [dev->mtl_dev newBufferWithLength:32 options:MTLResourceStorageModePrivate];
+    prewarm_fixed_pipelines(c);
     c->reset_enc_state_cache();
     bool init_perf = bo3_perf_enabled() || bo3_settings_hud_mode() == 2;
     c->perf_on = init_perf;

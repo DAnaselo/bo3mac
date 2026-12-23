@@ -273,13 +273,17 @@ struct Bo3MetalShader {
     std::string    name;
     uint32_t       hash;
     id<MTLFunction> mtl_fn;
-    id<MTLComputePipelineState> cs_pso; // lazily built for CS
+    id<MTLComputePipelineState> cs_pso; // built with the shader
+    uint16_t       cs_pso_skip = 0;     // dispatches to skip before the next try, if that failed
+    uint16_t       cs_pso_pause = 0;    // the same after another failure
     id<MTLBuffer>  icb_mtl_buf;         // extracted DCL_IMMEDIATE_CONSTANT_BUFFER
     Bo3BindingMap  bindings;
     std::vector<uint8_t> dxbc_bytes;    // retained raw DXBC for lazy compile & PSO fallback
     std::string    pending_generic_name; // non-empty when matched in Generic.metallib (lazy reflect on first use)
     std::mutex     compile_mtx;
     std::atomic<bool> compiled{false};
+    // The COM object plus the prewarm queue. Kept apart from com.refcount, whose value the game sees.
+    std::atomic<uint32_t> owners{1};
     bool           from_generic_metallib = false;
     bool           valid = false;
     // Cached VS input reflection (queried once at compile time, never per draw)
@@ -307,6 +311,8 @@ struct Bo3MetalInputLayout {
     Bo3MetalDevice *device;
     uint64_t   unique_id;
     std::vector<Bo3InputElemResolved> elements;
+    uint32_t   attr_mask = 0;
+    uint16_t   slot_mask = 0;
     uint64_t   layout_hash;
 };
 
@@ -463,6 +469,7 @@ struct Bo3MetalSwapChain {
     uint32_t        render_scale;      // 100 = off
     // B1: cached MetalFX spatial scaler (BO3ARM_METALFX=1), recreated on size/format change
     id<MTLFXSpatialScaler> fx_scaler;
+    id<MTLTexture>  linear_view; // retained only until backbuffer resize
     id<MTLTexture>  fx_out_tex;        // intermediate output when the drawable lacks the scaler's usage
     uint32_t        fx_in_w, fx_in_h, fx_out_w, fx_out_h;
     MTLPixelFormat  fx_in_fmt, fx_out_fmt;
@@ -527,7 +534,7 @@ struct Bo3PsoCacheStats {
     uint64_t pso_archive_hits;    // PSOs served from the persistent MTLBinaryArchive
     uint64_t pso_archive_adds;    // descriptors added to the archive (background queue)
     uint64_t pso_archive_flushes; // successful atomic archive serializations
-    uint64_t refl_reflected;      // reflect_generic_function() executions
+    uint64_t refl_reflected;      // binding maps obtained by building a pipeline
     uint64_t refl_disk_hits;      // reflections skipped thanks to the (disk-seeded) cache
     uint64_t refl_loaded;         // entries loaded from refl_cache_v1.bin at startup
     uint64_t refl_flushes;        // successful atomic refl_cache_v1.bin writes
@@ -536,6 +543,24 @@ struct Bo3PsoCacheStats {
     bool     disk_cache_enabled;
 };
 void bo3_pso_cache_get_stats(Bo3PsoCacheStats *out);
+
+// Time game threads spent blocked on shader preparation or PSO creation (cumulative), the longest
+// single block since the previous call (reset on read; single consumer), and background
+// shader-preparation progress. Shaders are queued for preparation when created
+// (BO3MAC_SHADER_PREWARM=0 disables; BO3MAC_SHADER_PREWARM_THREADS=N overrides the worker count).
+struct Bo3ShaderStallStats {
+    uint64_t shader_ns, shader_count;
+    uint64_t pso_ns, pso_count;
+    uint64_t max_ns;
+    uint64_t prewarm_queued, prewarm_done, prewarm_skipped;
+    uint64_t prewarm_pipelines; // built ahead of a predicted draw
+};
+void bo3_shader_stall_take(Bo3ShaderStallStats *out);
+// Remembers the state `ps` was just drawn with (a pipeline built for a draw), so that the pipelines of
+// related shaders can be prepared ahead of time (pipeline_recipes.h).
+void bo3_pipeline_learn(const Bo3MetalShader *ps, MTLRenderPipelineDescriptor *drawn);
+// Tests/tools: wait until no shader is queued or being prepared in the background.
+bool bo3_shader_prewarm_wait_idle(uint32_t timeout_ms);
 
 // =========================================================================
 // M5: Opt-in GPU / TBDR telemetry (BO3ARM_PERF_STATS=1, evaluated once; zero cost when unset)

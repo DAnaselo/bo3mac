@@ -15,6 +15,7 @@
 // libsteam_api.dylib (SteamAPI_ISteamXxx_Yyy -> jmp *off(%rax)).
 
 #include "shim_helpers.h"
+#include "offline_workshop.h"
 #include "../metal/settings_mac.h"
 #include <dirent.h>
 #include <dlfcn.h>
@@ -72,6 +73,7 @@ static uint64_t g_steam_rs_vt[STEAM_VT_SLOTS];
 static uint64_t g_steam_mm_vt[STEAM_VT_SLOTS];
 static uint64_t g_steam_gs_vt[STEAM_VT_SLOTS];
 static uint64_t g_steam_sub_vt[STEAM_VT_SLOTS];
+static uint64_t g_steam_ugc_vt[STEAM_VT_SLOTS];
 
 static uint64_t g_steam_client_obj  = 0;
 static uint64_t g_steam_user_obj    = 0;
@@ -82,6 +84,7 @@ static uint64_t g_steam_rs_obj      = 0;
 static uint64_t g_steam_mm_obj      = 0;
 static uint64_t g_steam_gs_obj      = 0;
 static uint64_t g_steam_sub_obj     = 0;
+static uint64_t g_steam_ugc_obj     = 0;
 
 static GuestRet steam_ret0(SHIM_PARAMS) { SHIM_UNUSED_ALL(); return ret_u64(0); }
 static GuestRet steam_ret1(SHIM_PARAMS) { SHIM_UNUSED_ALL(); return ret_u64(1); }
@@ -129,6 +132,7 @@ static uint64_t *steam_iface_for_version(const char *ver) {
     if (strncmp(ver, "SteamUtils", 10) == 0)          return &g_steam_utils_obj;
     if (strncmp(ver, "SteamMatchMaking0", 17) == 0)    return &g_steam_mm_obj;
     if (strncmp(ver, "STEAMREMOTESTORAGE_", 19) == 0) return &g_steam_rs_obj;
+    if (!steam_online() && strcmp(ver, "STEAMUGC_INTERFACE_VERSION008") == 0) return &g_steam_ugc_obj;
     return &g_steam_sub_obj;
 }
 
@@ -968,7 +972,15 @@ static void steam_init_mocks(void) {
     g_steam_rs_vt[23] = T_RET0;                      // SetCloudEnabledForApp (void)
     g_steam_rs_obj = (uint64_t)(uintptr_t)g_steam_rs_vt;
 
-    // ---- every other interface (UserStats, Matchmaking, HTTP, UGC, ...): inert zeros ----
+    // ISteamUGC008 offline. Only expose the installed-content queries BO3 uses.
+    steam_fill_vt(g_steam_ugc_vt, T_RET0);
+    g_steam_ugc_vt[55] = bo3_com_register_thunk(offline_ugc_count, "SteamUGC::GetNumSubscribedItems");
+    g_steam_ugc_vt[56] = bo3_com_register_thunk(offline_ugc_items, "SteamUGC::GetSubscribedItems");
+    g_steam_ugc_vt[57] = bo3_com_register_thunk(offline_ugc_state, "SteamUGC::GetItemState");
+    g_steam_ugc_vt[58] = bo3_com_register_thunk(offline_ugc_install_info, "SteamUGC::GetItemInstallInfo");
+    g_steam_ugc_obj = (uint64_t)(uintptr_t)g_steam_ugc_vt;
+
+    // ---- every other interface (UserStats, Matchmaking, HTTP, ...): inert zeros ----
     steam_fill_vt(g_steam_sub_vt, T_RET0);
     g_steam_sub_obj = (uint64_t)(uintptr_t)g_steam_sub_vt;
 }

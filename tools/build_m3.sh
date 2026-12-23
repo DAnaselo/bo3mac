@@ -8,6 +8,11 @@ RT="$CACHE/rt_objs"
 GEN="$CACHE/m2_gen"
 mkdir -p "$RT"
 
+if [ -f "$CACHE/core_shards/shard_075.o" ] && ! nm "$CACHE/core_shards/shard_075.o" | grep -c orig_g_1015273cb >/dev/null; then
+    echo "[build_m3] The engine shards come from an older version of bo3mac. Run ./install.sh first." >&2
+    exit 1
+fi
+
 # Generate M2 symbol registry & weak Aspyr stubs if missing or if any core shard changed
 NEED_GEN=0
 if [ ! -f "$GEN/gen_registry.c" ] || [ ! -f "$GEN/gen_extra_reg.c" ] || [ ! -f "$GEN/gen_binds.c" ] || [ ! -f "$GEN/gen_aspyr_weak.c" ]; then
@@ -39,6 +44,7 @@ clang "${CFLAGS[@]}" -c "$ROOT/runtime/havok_convert.c" -o "$RT/havok_convert.o"
 clang "${CFLAGS[@]}" -c "$ROOT/runtime/nav_convert.c" -o "$RT/nav_convert.o"
 clang "${CFLAGS[@]}" -c "$ROOT/runtime/script_fixes.c" -o "$RT/script_fixes.o"
 clang "${CFLAGS[@]}" -c "$ROOT/runtime/workshop_mac.c" -o "$RT/workshop_mac.o"
+clang++ "${CXXFLAGS[@]}" -c "$ROOT/runtime/stream_sort.cpp" -o "$RT/stream_sort.o"
 
 # Compile generated M2 glue objects if missing or newer than .o
 for gf in gen_aspyr_weak gen_binds gen_registry gen_extra_reg; do
@@ -49,7 +55,7 @@ for gf in gen_aspyr_weak gen_binds gen_registry gen_extra_reg; do
 done
 
 echo "[build_m3] Compiling Direct Metal backend (metal/*.mm) + DXBC->MSL + settings UI + media/audio/gamepad..."
-for f in com_thunks formats settings_mac window_mac dxgi_metal shader_cache d3d11_device d3d11_context; do
+for f in com_thunks formats settings_mac window_mac dxgi_metal shader_cache pipeline_recipes d3d11_device d3d11_context; do
     clang++ "${MMFLAGS[@]}" -c "$ROOT/metal/${f}.mm" -o "$RT/metal_${f}.o"
 done
 for f in dxbc_program dxbc_to_msl; do
@@ -58,6 +64,7 @@ done
 clang++ "${MMFLAGS[@]}" -c "$ROOT/runtime/media_avf.mm" -o "$RT/runtime_media_avf.o"
 clang++ "${MMFLAGS[@]}" -c "$ROOT/runtime/audio_coreaudio.mm" -o "$RT/runtime_audio_coreaudio.o"
 clang++ "${MMFLAGS[@]}" -c "$ROOT/runtime/gamepad_mac.mm" -o "$RT/runtime_gamepad_mac.o"
+clang++ "${MMFLAGS[@]}" -c "$ROOT/runtime/offline_workshop.mm" -o "$RT/offline_workshop.o"
 
 RT_OBJS=(
     "$RT/setjmp_arm64.o"
@@ -72,6 +79,7 @@ RT_OBJS=(
     "$RT/nav_convert.o"
     "$RT/script_fixes.o"
     "$RT/workshop_mac.o"
+    "$RT/stream_sort.o"
     "$RT/gen_aspyr_weak.o"
     "$RT/gen_binds.o"
     "$RT/gen_registry.o"
@@ -82,6 +90,7 @@ RT_OBJS=(
     "$RT/metal_window_mac.o"
     "$RT/metal_dxgi_metal.o"
     "$RT/metal_shader_cache.o"
+    "$RT/metal_pipeline_recipes.o"
     "$RT/metal_d3d11_device.o"
     "$RT/metal_d3d11_context.o"
     "$RT/dxbc_dxbc_program.o"
@@ -89,6 +98,7 @@ RT_OBJS=(
     "$RT/runtime_media_avf.o"
     "$RT/runtime_audio_coreaudio.o"
     "$RT/runtime_gamepad_mac.o"
+    "$RT/offline_workshop.o"
 )
 
 echo "[build_m3] Linking libbo3_recomp.dylib (atomic swap)..."

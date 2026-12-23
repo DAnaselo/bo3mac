@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import "WorkshopView.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #include <ctype.h>
@@ -349,6 +350,10 @@ static bool is_steam_running() {
     NSButton      *_playBtn;
     NSTask        *_gameTask;
     NSTimer       *_steamTimer;
+    WorkshopView *_workshop;
+    NSView *_settings;
+    NSSegmentedControl *_tabs;
+    NSString *_refreshName;
 }
 @end
 
@@ -385,6 +390,11 @@ static bool is_steam_running() {
         _gamePathLabel.stringValue = [NSString stringWithUTF8String:_cfg.game_dir.c_str()];
         _playBtn.enabled = NO;
         _playBtn.title = @"Running…";
+    } else if (_workshop.mutating) {
+        _statusLabel.stringValue = @"Updating local maps — Play is available when this finishes";
+        _statusLabel.textColor = [NSColor systemOrangeColor];
+        _gamePathLabel.stringValue = [NSString stringWithUTF8String:_cfg.game_dir.c_str()];
+        _playBtn.enabled = NO;
     } else {
         if (_cfg.offline) {
             _statusLabel.stringValue = @"Ready — Offline Mode (Solo Zombies / Campaign)";
@@ -453,6 +463,7 @@ static bool is_steam_running() {
 }
 
 - (void)onLocateGame:(id)sender {
+    if (_workshop.mutating || _gameTask.running) { NSBeep(); return; }
     (void)sender;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseDirectories = YES;
@@ -464,6 +475,7 @@ static bool is_steam_running() {
         std::string chosen = panel.URL.path.UTF8String;
         if (is_valid_bo3_dir(chosen)) {
             _cfg.game_dir = chosen;
+            _workshop.gamePath = @(chosen.c_str());
             save_config(_cfg);
             [self refreshStatus];
         } else {
@@ -486,6 +498,7 @@ static bool is_steam_running() {
 }
 
 - (void)onPlay:(id)sender {
+    if (_workshop.mutating || _gameTask.running) { NSBeep(); return; }
     (void)sender;
     save_config(_cfg);
 
@@ -517,6 +530,7 @@ static bool is_steam_running() {
     NSMutableDictionary<NSString *, NSString *> *env =
         [NSMutableDictionary dictionaryWithDictionary:[NSProcessInfo processInfo].environment];
     env[@"BO3MAC_CACHE_DIR"] = [NSString stringWithUTF8String:_cfg.cache_dir.c_str()];
+    env[@"BO3MAC_REFRESH_NAME"] = _refreshName;
     env[@"BO3_GAME_DIR"] = [NSString stringWithUTF8String:_cfg.game_dir.c_str()];
     if (file_exists(metallib)) {
         env[@"BO3MAC_METALLIB"] = [NSString stringWithUTF8String:metallib.c_str()];
@@ -550,10 +564,13 @@ static bool is_steam_running() {
             BO3LauncherDelegate *s = weakSelf;
             if (!s) return;
             s->_gameTask = nil;
+            s->_workshop.playing = NO;
             // Reload settings.ini in case user tweaked settings live via F10 / Cmd+, in-game!
             s->_cfg = load_config(s->_hw);
             s->_cfg.game_dir = autodetect_game_dir(s->_cfg.game_dir);
             s->_cfg.cache_dir = autodetect_cache_dir(s->_cfg.cache_dir);
+            s->_workshop.gamePath = @(s->_cfg.game_dir.c_str());
+            [s->_workshop refresh:nil];
             [s syncControlsFromConfig];
             [s->_win makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
@@ -579,13 +596,43 @@ static bool is_steam_running() {
         return;
     }
     _gameTask = task;
+    _workshop.playing = YES;
     [self refreshStatus];
     [_win orderOut:nil];
 }
 
+- (void)selectTab:(id)sender {
+    BOOL workshop = _tabs.selectedSegment == 1;
+    _settings.hidden = workshop;
+    _workshop.hidden = !workshop;
+    _playBtn.keyEquivalent = workshop ? @"" : @"\r";
+    if (workshop) [_workshop refresh:nil];
+    else [self refreshStatus];
+}
+
+- (void)refreshFromGame:(NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_gameTask.running) return;
+        self->_tabs.selectedSegment = 1;
+        [self selectTab:nil];
+        [self->_win makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    });
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (_workshop.mutating) { NSBeep(); return NO; }
+    return YES;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    if (_workshop.mutating) { NSBeep(); return NSTerminateCancel; }
+    return NSTerminateNow;
+}
+
 - (void)buildUI {
     const CGFloat W = 500.0, H = 515.0;
-    _win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
+    _win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H + 40)
                                        styleMask:(NSWindowStyleMaskTitled |
                                                   NSWindowStyleMaskClosable |
                                                   NSWindowStyleMaskMiniaturizable)
@@ -602,7 +649,21 @@ static bool is_steam_running() {
     bg.material = NSVisualEffectMaterialUnderWindowBackground;
     bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     bg.state = NSVisualEffectStateActive;
-    _win.contentView = bg;
+    _win.releasedWhenClosed = NO;
+    _settings = bg;
+    [_win.contentView addSubview:bg];
+    _tabs = [NSSegmentedControl segmentedControlWithLabels:@[@"Game", @"Workshop"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectTab:)];
+    _tabs.frame = NSMakeRect(90, H + 4, 320, 30);
+    _tabs.selectedSegment = 0;
+    [_win.contentView addSubview:_tabs];
+    _workshop = [[WorkshopView alloc] initWithFrame:bg.frame];
+    _workshop.hidden = YES;
+    [_win.contentView addSubview:_workshop];
+    _workshop.gamePath = @(_cfg.game_dir.c_str());
+    _refreshName = [@"io.github.mawlicious.bo3mac.refresh." stringByAppendingString:NSUUID.UUID.UUIDString];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshFromGame:)
+        name:_refreshName object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
 
     CGFloat y = H - 52;
     [bg addSubview:[self makeLabel:@"Call of Duty: Black Ops III"
@@ -774,7 +835,8 @@ static bool is_steam_running() {
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
-    if (!flag && (!_gameTask || !_gameTask.isRunning)) {
+    if (!flag) {
+        if (_gameTask.running) { _tabs.selectedSegment = 1; [self selectTab:nil]; }
         [_win makeKeyAndOrderFront:nil];
     }
     return YES;

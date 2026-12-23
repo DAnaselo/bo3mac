@@ -98,6 +98,7 @@ done
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 loader="$root/build/bo3_loader"
+export BO3MAC_WORKSHOP_HELPER="$root/tools/workshop.py"
 cache_dir=$(python3 "$root/tools/bo3_paths.py" --cache-dir)
 dylib=${BO3ARM_DYLIB:-$cache_dir/libbo3_recomp.dylib}
 if [ -n "${BO3_ASSETS_DIR-}" ]; then

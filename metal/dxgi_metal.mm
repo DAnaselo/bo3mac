@@ -1114,6 +1114,7 @@ static SHIM_DEF(dxgi_swapchain_resize_buffers) {
     const uint32_t nw = sc->desc.BufferDesc.Width;
     const uint32_t nh = sc->desc.BufferDesc.Height;
     const uint32_t dw = sc->native_w, dh = sc->native_h;
+    sc->linear_view = nil;
     if (sc->bb_state) sc->bb_state->resize(nw, nh, sc->desc.BufferDesc.Format);
     if (sc->backbuffer_tex) {
         os_unfair_lock_lock(&sc->backbuffer_tex->view_lock);

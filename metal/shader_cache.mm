@@ -1,5 +1,6 @@
 #import <Metal/Metal.h>
 #include "d3d11_metal.h"
+#include "pipeline_recipes.h"
 #include "dxbc/dxbc_to_msl.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -7,7 +8,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <pwd.h>
+#include <sys/qos.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +20,8 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -90,14 +96,25 @@ bool bo3_dxbc_extract_isgn(const uint8_t *dxbc, size_t len, std::vector<Bo3DxbcI
 // Shader Cache (Generic.metallib Reflection + Disk Cache + DXBC->MSL Fallback)
 // =========================================================================
 
-static std::mutex g_sc_mtx;
+// no_destroy: prewarm workers may still be finishing a job while exit() runs static destructors.
+[[clang::no_destroy]] static std::mutex g_sc_mtx;
 static id<MTLDevice>  g_sc_dev = nil;
 static id<MTLLibrary> g_generic_lib = nil;
 static id<MTLFunction> g_dummy_fs = nil;
-static std::unordered_map<std::string, std::string> g_vs_by_base; // base_key -> full vs_main_* name
-static std::unordered_set<std::string> g_generic_names;           // all function names in Generic.metallib (O(1) lookup)
-static std::unordered_map<std::string, Bo3BindingMap> g_reflected_cache;
+[[clang::no_destroy]] static std::unordered_map<std::string, std::string> g_vs_by_base; // base_key() -> full vs_main_* name
+[[clang::no_destroy]] static std::unordered_map<std::string, std::string> g_fs_by_base; // base_key() -> full fs_main_* name
+[[clang::no_destroy]] static std::unordered_map<std::string, std::vector<std::string>> g_fs_by_family; // bo3_shader_family()
+[[clang::no_destroy]] static std::unordered_set<std::string> g_generic_names;           // all function names in Generic.metallib (O(1) lookup)
+[[clang::no_destroy]] static std::unordered_map<std::string, Bo3BindingMap> g_reflected_cache;
 static std::atomic<uint32_t> g_hits{0}, g_misses{0}, g_translated{0}, g_tr_fail{0};
+
+// Generic.metallib names both halves of a material alike: strip "vs_main_"/"fs_main_" and "_XXXXXXXX__GEN".
+static std::string base_key(const std::string &fn_name) {
+    return fn_name.size() > 22 ? fn_name.substr(8, fn_name.size() - 22) : std::string();
+}
+static id<MTLFunction> library_function(const std::string &name) {
+    return [g_generic_lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+}
 
 static uint32_t fnv1a_32(const uint8_t *p, size_t n) {
     uint32_t h = 2166136261u;
@@ -559,46 +576,73 @@ static MTLRenderPipelineDescriptor *make_vs_desc(id<MTLFunction> vs_fn) {
     return d;
 }
 
+// Record the vertex attributes a VS reads (known without building a pipeline).
+static void note_vertex_inputs(id<MTLFunction> fn, Bo3BindingMap *out_map) {
+    for (MTLVertexAttribute *a in fn.vertexAttributes) {
+        if (a.isActive && a.attributeIndex < 32) {
+            out_map->vs_input_mask |= (1u << a.attributeIndex);
+            if (a.attributeType == MTLDataTypeUInt4 || a.attributeType == MTLDataTypeUInt3 ||
+                a.attributeType == MTLDataTypeUInt2 || a.attributeType == MTLDataTypeUInt)
+                out_map->vs_input_types[a.attributeIndex] = 1;
+            else if (a.attributeType == MTLDataTypeInt4 || a.attributeType == MTLDataTypeInt3 ||
+                     a.attributeType == MTLDataTypeInt2 || a.attributeType == MTLDataTypeInt)
+                out_map->vs_input_types[a.attributeIndex] = 2;
+        }
+    }
+}
+
+// If Metal's compiler process crashes, every build in progress fails, and Metal remembers the failure for
+// that exact descriptor. The builders below then try again with one more mutability hint each time, which
+// states the default but makes it a different descriptor.
+constexpr int kCrashRetries = 4;
+static bool compiler_crashed(NSError *err) { return [err.localizedDescription containsString:@"XPC_ERROR"]; }
+static id<MTLRenderPipelineState> build_render_pipeline(id<MTLDevice> dev, MTLRenderPipelineDescriptor *d,
+                                                        MTLRenderPipelineReflection **reflection, NSError **err) {
+    const MTLPipelineOption options = reflection ? MTLPipelineOptionBindingInfo : MTLPipelineOptionNone;
+    NSError *why = nil;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:d options:options reflection:reflection error:&why];
+    for (int i = 0; !pso && i < kCrashRetries && compiler_crashed(why); i++) {
+        d.fragmentBuffers[i].mutability = MTLMutabilityMutable;
+        pso = [dev newRenderPipelineStateWithDescriptor:d options:options reflection:reflection error:&why];
+    }
+    if (err) *err = why;
+    return pso;
+}
+static id<MTLComputePipelineState> build_compute_pipeline(id<MTLDevice> dev, MTLComputePipelineDescriptor *d,
+                                                          MTLComputePipelineReflection **reflection, NSError **err) {
+    const MTLPipelineOption options = reflection ? MTLPipelineOptionBindingInfo : MTLPipelineOptionNone;
+    NSError *why = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:d options:options reflection:reflection error:&why];
+    for (int i = 0; !pso && i < kCrashRetries && compiler_crashed(why); i++) {
+        d.buffers[i].mutability = MTLMutabilityMutable;
+        pso = [dev newComputePipelineStateWithDescriptor:d options:options reflection:reflection error:&why];
+    }
+    if (err) *err = why;
+    return pso;
+}
+
 static bool reflect_generic_function(Bo3ShaderStage stage, const std::string &fn_name,
                                      id<MTLFunction> fn, const uint8_t *dxbc, size_t dxbc_len,
                                      Bo3BindingMap *out_map) {
     bo3_binding_map_init(out_map);
     @autoreleasepool {
-        NSError *err = nil;
         if (stage == BO3_STAGE_CS) {
             MTLComputePipelineReflection *refl = nil;
-            id<MTLComputePipelineState> cps = [g_sc_dev newComputePipelineStateWithFunction:fn
-                                                                                    options:MTLPipelineOptionBindingInfo
-                                                                                 reflection:&refl
-                                                                                      error:&err];
-            if (cps && refl) {
+            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+            cd.computeFunction = fn;
+            if (build_compute_pipeline(g_sc_dev, cd, &refl, nullptr) && refl) {
                 apply_reflection_bindings(refl.bindings, out_map);
                 return true;
             }
             return false;
         }
         if (stage == BO3_STAGE_VS) {
-            // Capture vertex attributes directly from MTLFunction
-            for (MTLVertexAttribute *a in fn.vertexAttributes) {
-                if (a.isActive && a.attributeIndex < 32) {
-                    out_map->vs_input_mask |= (1u << a.attributeIndex);
-                    if (a.attributeType == MTLDataTypeUInt4 || a.attributeType == MTLDataTypeUInt3 ||
-                        a.attributeType == MTLDataTypeUInt2 || a.attributeType == MTLDataTypeUInt)
-                        out_map->vs_input_types[a.attributeIndex] = 1;
-                    else if (a.attributeType == MTLDataTypeInt4 || a.attributeType == MTLDataTypeInt3 ||
-                             a.attributeType == MTLDataTypeInt2 || a.attributeType == MTLDataTypeInt)
-                        out_map->vs_input_types[a.attributeIndex] = 2;
-                }
-            }
+            note_vertex_inputs(fn, out_map);
             MTLRenderPipelineDescriptor *d = make_vs_desc(fn);
             d.fragmentFunction = g_dummy_fs;
             d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             MTLRenderPipelineReflection *refl = nil;
-            id<MTLRenderPipelineState> rps = [g_sc_dev newRenderPipelineStateWithDescriptor:d
-                                                                                    options:MTLPipelineOptionBindingInfo
-                                                                                 reflection:&refl
-                                                                                      error:&err];
-            if (rps && refl) {
+            if (build_render_pipeline(g_sc_dev, d, &refl, nullptr) && refl) {
                 apply_reflection_bindings(refl.vertexBindings, out_map);
                 return true;
             }
@@ -607,12 +651,8 @@ static bool reflect_generic_function(Bo3ShaderStage stage, const std::string &fn
         if (stage == BO3_STAGE_PS) {
             // Pair with a matching VS from Generic.metallib by base name (strip "fs_main_" and "_XXXXXXXX__GEN")
             id<MTLFunction> pair_vs = nil;
-            if (fn_name.size() > 22) {
-                std::string key = fn_name.substr(8, fn_name.size() - 22);
-                auto it = g_vs_by_base.find(key);
-                if (it != g_vs_by_base.end()) {
-                    pair_vs = [g_generic_lib newFunctionWithName:[NSString stringWithUTF8String:it->second.c_str()]];
-                }
+            if (auto it = g_vs_by_base.find(base_key(fn_name)); it != g_vs_by_base.end()) {
+                pair_vs = library_function(it->second);
             }
             if (!pair_vs) {
                 // If DXBC ISGN is available, synthesize an exact-type reflection VS for this FS
@@ -667,11 +707,7 @@ static bool reflect_generic_function(Bo3ShaderStage stage, const std::string &fn
             if (dxbc && dxbc_len >= 32 && parse_dxbc_osgn_formats(dxbc, dxbc_len, osgn_fmts)) {
                 for (int i = 0; i < 8; i++) d.colorAttachments[i].pixelFormat = osgn_fmts[i];
                 MTLRenderPipelineReflection *refl = nil;
-                id<MTLRenderPipelineState> rps = [g_sc_dev newRenderPipelineStateWithDescriptor:d
-                                                                                        options:MTLPipelineOptionBindingInfo
-                                                                                     reflection:&refl
-                                                                                          error:&err];
-                if (rps && refl) {
+                if (build_render_pipeline(g_sc_dev, d, &refl, nullptr) && refl) {
                     apply_reflection_bindings(refl.fragmentBindings, out_map);
                     return true;
                 }
@@ -683,11 +719,7 @@ static bool reflect_generic_function(Bo3ShaderStage stage, const std::string &fn
             for (MTLPixelFormat pf : probe_fmts) {
                 for (int i = 0; i < 8; i++) d.colorAttachments[i].pixelFormat = pf;
                 MTLRenderPipelineReflection *refl = nil;
-                id<MTLRenderPipelineState> rps = [g_sc_dev newRenderPipelineStateWithDescriptor:d
-                                                                                        options:MTLPipelineOptionBindingInfo
-                                                                                     reflection:&refl
-                                                                                          error:&err];
-                if (rps && refl) {
+                if (build_render_pipeline(g_sc_dev, d, &refl, nullptr) && refl) {
                     apply_reflection_bindings(refl.fragmentBindings, out_map);
                     return true;
                 }
@@ -702,10 +734,11 @@ static bool reflect_generic_function(Bo3ShaderStage stage, const std::string &fn
 // =========================================================================
 // M5: Persistent MTLBinaryArchive PSO cache + Generic.metallib reflection cache
 // =========================================================================
-// Directory: $BO3ARM_CACHE_DIR or ~/Library/Caches/bo3arm/ (BO3ARM_NO_DISK_CACHE=1 disables).
+// Directory: $BO3MAC_CACHE_DIR, $BO3ARM_CACHE_DIR or ~/Library/Caches/bo3mac/ (BO3ARM_NO_DISK_CACHE=1 disables).
 //   pso_archive_v1.metallib, pso_archive_v1.<N>.metallib  (MTLBinaryArchive segments)
 //   pso_archive_v1.meta  (key: GPU name + macOS version/build; mismatch -> all segments dropped)
 //   refl_cache_v1.bin    (magic, schema, sizeof(Bo3BindingMap), Generic.metallib size+mtime, FNV-1a)
+//   pipeline_recipes_v1.txt  (render states each shader family was drawn with, FNV-1a; pipeline_recipes.h)
 //
 // Segmented archive (verified on Apple M4 / macOS 27.3): an MTLBinaryArchive loaded from a file
 // cannot be appended to and re-serialized once its pipelines link real VS->FS varyings, and an
@@ -760,6 +793,9 @@ struct Bo3DiskCache {
     bool     lib_ok = false;
     uint64_t lib_size = 0;
     int64_t  lib_mtime_s = 0, lib_mtime_ns = 0;
+    // Pipeline recipes
+    std::string recipes_path;
+    std::atomic<uint32_t> recipes_dirty{0}; // learned since the last write
     // Scheduling
     std::atomic<bool>     flush_scheduled{false};
     std::atomic<uint64_t> last_new_ns{0};
@@ -780,7 +816,20 @@ static std::atomic<uint64_t> g_pso_builds{0}, g_pso_archive_hits{0}, g_pso_archi
 static std::atomic<uint64_t> g_pso_archive_flushes{0}, g_refl_reflected{0}, g_refl_disk_hits{0};
 static std::atomic<uint64_t> g_refl_loaded{0}, g_refl_flushes{0};
 static std::atomic<bool>     g_archive_loaded{false};
-static std::unordered_set<std::string> g_refl_disk_keys; // names loaded from refl_cache_v1.bin (g_sc_mtx)
+[[clang::no_destroy]] static std::unordered_set<std::string> g_refl_disk_keys; // names loaded from refl_cache_v1.bin (g_sc_mtx)
+
+// Render-path stall accounting. Shader preparation and PSO creation that run on a game thread
+// (anything except a prewarm worker) block that thread, so their wall time is a frame hitch.
+// PSOs built inside a shader preparation are counted once, as shader time.
+static thread_local bool t_prewarm_worker = false;
+static thread_local bool t_in_shader_prep = false;
+static std::atomic<uint64_t> g_stall_shader_ns{0}, g_stall_shader_n{0};
+static std::atomic<uint64_t> g_stall_pso_ns{0}, g_stall_pso_n{0};
+static std::atomic<uint64_t> g_stall_max_ns{0};
+static std::atomic<uint64_t> g_pw_queued{0}, g_pw_done{0}, g_pw_skipped{0}, g_pw_pipelines{0};
+
+static std::atomic<uint32_t> g_stall_active{0};      // game threads inside a StallScope right now
+static std::atomic<uint64_t> g_stall_last_end_ns{0}; // when the latest one finished
 
 static uint64_t dc_now_ns() {
     static mach_timebase_info_data_t tb;
@@ -788,6 +837,26 @@ static uint64_t dc_now_ns() {
     std::call_once(once, [] { mach_timebase_info(&tb); });
     return mach_absolute_time() * tb.numer / tb.denom;
 }
+
+// Accounts one blocking build on a game thread and tells the prewarm workers to stay out of its way.
+struct StallScope {
+    std::atomic<uint64_t> &total, &count;
+    const uint64_t t0 = dc_now_ns();
+    StallScope(std::atomic<uint64_t> &t, std::atomic<uint64_t> &c) : total(t), count(c) {
+        g_stall_active.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~StallScope() {
+        const uint64_t now = dc_now_ns(), ns = now - t0;
+        total.fetch_add(ns, std::memory_order_relaxed);
+        count.fetch_add(1, std::memory_order_relaxed);
+        uint64_t cur = g_stall_max_ns.load(std::memory_order_relaxed);
+        while (ns > cur && !g_stall_max_ns.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {}
+        g_stall_last_end_ns.store(now, std::memory_order_relaxed);
+        g_stall_active.fetch_sub(1, std::memory_order_relaxed);
+    }
+    StallScope(const StallScope &) = delete;
+    StallScope &operator=(const StallScope &) = delete;
+};
 
 static bool mkdir_p(const std::string &path, mode_t mode) {
     if (path.empty()) return false;
@@ -1001,6 +1070,39 @@ static void refl_cache_note_new(const std::string &name, const Bo3BindingMap &m)
     g_dc->last_new_ns.store(dc_now_ns(), std::memory_order_relaxed);
 }
 
+// ---- Pipeline recipes (pipeline_recipes_v1.txt): text, then a line with its checksum ----
+static std::string recipes_checksum(const char *text, size_t len) {
+    char line[32];
+    snprintf(line, sizeof(line), "end %016llx\n", (unsigned long long)fnv1a_64((const uint8_t *)text, len));
+    return line;
+}
+
+// Init-time. A damaged file is dropped as a whole: Metal aborts on invalid pipeline states.
+static void recipes_load(Bo3DiskCache *dc) {
+    std::vector<uint8_t> buf;
+    if (!read_file(dc->recipes_path, &buf)) return;
+    const std::string file((const char *)buf.data(), buf.size());
+    const size_t end = file.rfind("end ");
+    if (end == std::string::npos || file.substr(end) != recipes_checksum(file.data(), end)) {
+        fprintf(stderr, "[shader-cache] pipeline_recipes_v1.txt rejected (checksum) -> starting over\n");
+        fflush(stderr);
+        return;
+    }
+    bo3_recipes_add_saved(file.substr(0, end));
+}
+
+// queue-only
+static void recipes_flush_on_queue() {
+    Bo3DiskCache *const dc = dc_get();
+    if (!dc || !dc->writable || dc->recipes_dirty.exchange(0, std::memory_order_relaxed) == 0) return;
+    std::string file = bo3_recipes_save();
+    file += recipes_checksum(file.data(), file.size());
+    if (!write_file_atomic(dc->recipes_path, file.data(), file.size())) { // tried again with the next new recipe
+        fprintf(stderr, "[shader-cache] WARNING: failed to write %s (errno=%d)\n", dc->recipes_path.c_str(), errno);
+        fflush(stderr);
+    }
+}
+
 // ---- MTLBinaryArchive segments (pso_archive_v1[.<N>].metallib) ----
 static std::string segment_path(const std::string &dir, uint32_t n) {
     return dir + (n == 0 ? std::string("/pso_archive_v1.metallib")
@@ -1038,7 +1140,7 @@ static bool is_exact_cache_tmp_name(const char *nm) {
         if (++pid_len > 10) return false;
     }
     std::string base(nm, (size_t)(dot - nm));
-    if (base == "refl_cache_v1.bin" || base == "pso_archive_v1.meta") return true;
+    if (base == "refl_cache_v1.bin" || base == "pso_archive_v1.meta" || base == "pipeline_recipes_v1.txt") return true;
     uint64_t seg = 0;
     return parse_segment_name(base.c_str(), &seg);
 }
@@ -1184,6 +1286,7 @@ static void archive_flush_on_queue() {
 static void disk_flush_on_queue() {
     archive_flush_on_queue();
     refl_cache_flush_on_queue();
+    recipes_flush_on_queue();
     if (Bo3DiskCache *d = dc_get()) d->last_flush_ns.store(dc_now_ns(), std::memory_order_relaxed);
 }
 
@@ -1224,9 +1327,8 @@ static void enqueue_archive_add(id descriptor, bool is_compute) {
     });
 }
 
-id<MTLRenderPipelineState> bo3_pso_create_render(id<MTLDevice> dev, MTLRenderPipelineDescriptor *d, NSError **err,
-                                                 bool allow_archive) {
-    if (!dev || !d) return nil;
+static id<MTLRenderPipelineState> pso_create_render(id<MTLDevice> dev, MTLRenderPipelineDescriptor *d, NSError **err,
+                                                   bool allow_archive) {
     Bo3DiskCache *const g_dc = allow_archive ? dc_get() : nullptr;
     if (g_dc && g_dc->read_segs) {
         std::lock_guard<std::mutex> lk(g_dc->lookup_mtx); // never held by the disk queue
@@ -1242,7 +1344,7 @@ id<MTLRenderPipelineState> bo3_pso_create_render(id<MTLDevice> dev, MTLRenderPip
             return pso;
         }
     }
-    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:d error:err];
+    id<MTLRenderPipelineState> pso = build_render_pipeline(dev, d, nullptr, err);
     if (pso) {
         g_pso_builds.fetch_add(1, std::memory_order_relaxed);
         if (g_dc) enqueue_archive_add(d, false);
@@ -1250,9 +1352,8 @@ id<MTLRenderPipelineState> bo3_pso_create_render(id<MTLDevice> dev, MTLRenderPip
     return pso;
 }
 
-id<MTLComputePipelineState> bo3_pso_create_compute(id<MTLDevice> dev, id<MTLFunction> fn, NSError **err,
-                                                   bool allow_archive) {
-    if (!dev || !fn) return nil;
+static id<MTLComputePipelineState> pso_create_compute(id<MTLDevice> dev, id<MTLFunction> fn, NSError **err,
+                                                     bool allow_archive) {
     Bo3DiskCache *const g_dc = allow_archive ? dc_get() : nullptr;
     MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
     cd.computeFunction = fn;
@@ -1270,10 +1371,7 @@ id<MTLComputePipelineState> bo3_pso_create_compute(id<MTLDevice> dev, id<MTLFunc
             return pso;
         }
     }
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:cd
-                                                                         options:MTLPipelineOptionNone
-                                                                      reflection:nil
-                                                                           error:err];
+    id<MTLComputePipelineState> pso = build_compute_pipeline(dev, cd, nullptr, err);
     if (pso) {
         g_pso_builds.fetch_add(1, std::memory_order_relaxed);
         if (g_dc) enqueue_archive_add(cd, true);
@@ -1281,12 +1379,55 @@ id<MTLComputePipelineState> bo3_pso_create_compute(id<MTLDevice> dev, id<MTLFunc
     return pso;
 }
 
+// A game thread that needs what a prewarm worker has begun waits for it, in Metal or on the shader's mutex,
+// and neither passes on its priority. On a busy Mac that took many times longer than the work itself, so the
+// game thread lends its priority to the worker that has this function (either half of a pair) in hand.
+struct PriorityLoan {
+    std::vector<pthread_override_t> loans;
+    explicit PriorityLoan(const std::string &function_name);
+    ~PriorityLoan() { for (pthread_override_t loan : loans) pthread_override_qos_class_end_np(loan); }
+    PriorityLoan(const PriorityLoan &) = delete;
+    PriorityLoan &operator=(const PriorityLoan &) = delete;
+};
+
+id<MTLRenderPipelineState> bo3_pso_create_render(id<MTLDevice> dev, MTLRenderPipelineDescriptor *d, NSError **err,
+                                                 bool allow_archive) {
+    if (!dev || !d) return nil;
+    if (t_prewarm_worker || t_in_shader_prep) return pso_create_render(dev, d, err, allow_archive);
+    StallScope stall(g_stall_pso_ns, g_stall_pso_n);
+    PriorityLoan loan(d.fragmentFunction.name.UTF8String ?: "");
+    return pso_create_render(dev, d, err, allow_archive);
+}
+
+id<MTLComputePipelineState> bo3_pso_create_compute(id<MTLDevice> dev, id<MTLFunction> fn, NSError **err,
+                                                   bool allow_archive) {
+    if (!dev || !fn) return nil;
+    if (t_prewarm_worker || t_in_shader_prep) return pso_create_compute(dev, fn, err, allow_archive);
+    StallScope stall(g_stall_pso_ns, g_stall_pso_n);
+    return pso_create_compute(dev, fn, err, allow_archive);
+}
+
+void bo3_shader_stall_take(Bo3ShaderStallStats *out) {
+    if (!out) return;
+    // Single consumer (the --perf reporter): totals are cumulative, the max resets per call.
+    out->shader_ns = g_stall_shader_ns.load(std::memory_order_relaxed);
+    out->shader_count = g_stall_shader_n.load(std::memory_order_relaxed);
+    out->pso_ns = g_stall_pso_ns.load(std::memory_order_relaxed);
+    out->pso_count = g_stall_pso_n.load(std::memory_order_relaxed);
+    out->max_ns = g_stall_max_ns.exchange(0, std::memory_order_relaxed);
+    out->prewarm_queued = g_pw_queued.load(std::memory_order_relaxed);
+    out->prewarm_done = g_pw_done.load(std::memory_order_relaxed);
+    out->prewarm_skipped = g_pw_skipped.load(std::memory_order_relaxed);
+    out->prewarm_pipelines = g_pw_pipelines.load(std::memory_order_relaxed);
+}
+
 void bo3_shader_cache_on_present(void) {
     Bo3DiskCache *const g_dc = dc_get();
     if (!g_dc || !g_dc->queue) return;
     uint32_t pend = g_dc->arch_dirty.load(std::memory_order_relaxed) +
                     g_dc->arch_queued.load(std::memory_order_relaxed) +
-                    g_dc->refl_dirty.load(std::memory_order_relaxed);
+                    g_dc->refl_dirty.load(std::memory_order_relaxed) +
+                    g_dc->recipes_dirty.load(std::memory_order_relaxed);
     if (pend == 0 || g_dc->flush_scheduled.load(std::memory_order_relaxed)) return;
     const uint64_t now = dc_now_ns();
     const uint64_t ln = g_dc->last_new_ns.load(std::memory_order_relaxed);
@@ -1356,6 +1497,7 @@ static void disk_cache_init_locked(id<MTLDevice> dev, const char *lib_path) {
     dc->dir = dir;
     dc->archive_meta_path = dir + "/pso_archive_v1.meta";
     dc->refl_path = dir + "/refl_cache_v1.bin";
+    dc->recipes_path = dir + "/pipeline_recipes_v1.txt";
     // Single-writer ownership across concurrent launches (fd kept open for the process lifetime).
     const std::string lock_path = dir + "/.bo3arm.lock";
     dc->lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
@@ -1378,6 +1520,7 @@ static void disk_cache_init_locked(id<MTLDevice> dev, const char *lib_path) {
         refl_cache_load_locked(dc, &g_reflected_cache);
         if (dc->refl_needs_write) dc->refl_dirty.store(1, std::memory_order_relaxed);
     }
+    recipes_load(dc);
     archive_init(dc, dev);
     // Publish only now: every field (queue, read_segs, session, segs_loaded, ...) is initialized.
     g_dc_pub.store(dc, std::memory_order_release);
@@ -1435,9 +1578,11 @@ void bo3_shader_cache_init(id<MTLDevice> dev) {
             for (NSString *ns in names) {
                 std::string s(ns.UTF8String);
                 g_generic_names.insert(s);
-                if (s.rfind("vs_main_", 0) == 0 && s.size() > 22) {
-                    std::string key = s.substr(8, s.size() - 22);
-                    g_vs_by_base[key] = s;
+                const std::string key = base_key(s);
+                if (s.rfind("vs_main_", 0) == 0 && !key.empty()) g_vs_by_base[key] = s;
+                if (s.rfind("fs_main_", 0) == 0) {
+                    if (!key.empty()) g_fs_by_base[key] = s;
+                    g_fs_by_family[bo3_shader_family(s)].push_back(s);
                 }
             }
             fprintf(stderr, "[shader-cache] Loaded Generic.metallib: %lu functions (%zu VS base keys)\n",
@@ -1447,6 +1592,7 @@ void bo3_shader_cache_init(id<MTLDevice> dev) {
                     err ? err.localizedDescription.UTF8String : "?");
         }
         fflush(stderr);
+        bo3_recipes_add_builtin();
         disk_cache_init_locked(dev, lib_path);
     }
 }
@@ -1484,12 +1630,14 @@ static uint32_t shader_qi(Bo3ComBase *self, const Bo3GUID *riid, void **ppv) {
     *ppv = nullptr;
     return BO3_E_NOINTERFACE;
 }
-static void shader_dtor(Bo3ComBase *self) {
-    Bo3MetalShader *sh = (Bo3MetalShader *)self;
+// Drop one owner (the COM object the game sees, or the prewarm queue); the last one frees the shader.
+static void shader_drop_owner(Bo3MetalShader *sh) {
+    if (sh->owners.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     Bo3MetalDevice *dev = sh->device;
     delete sh;
     if (dev) dev->release_internal_ref();
 }
+static void shader_dtor(Bo3ComBase *self) { shader_drop_owner((Bo3MetalShader *)self); }
 
 // Translate + compile the retained DXBC into `out` (never touches the shader's primary state).
 static bool compile_shader_from_dxbc_locked(Bo3MetalShader *sh, Bo3ShaderVariant *out, bool force_float4 = false) {
@@ -1531,9 +1679,9 @@ static bool compile_shader_from_dxbc_locked(Bo3MetalShader *sh, Bo3ShaderVariant
                     opts.languageVersion = MTLLanguageVersion3_0;
                 }
             }
-            id<MTLLibrary> lib = [sh->device->mtl_dev newLibraryWithSource:[NSString stringWithUTF8String:res.msl.c_str()]
-                                                                   options:opts
-                                                                     error:&err];
+            NSString *source = [NSString stringWithUTF8String:res.msl.c_str()];
+            id<MTLLibrary> lib = [sh->device->mtl_dev newLibraryWithSource:source options:opts error:&err];
+            if (!lib && compiler_crashed(err)) lib = [sh->device->mtl_dev newLibraryWithSource:source options:opts error:&err];
             if (lib) {
                 const char *ename = res.entry_name.empty() ? sh->name.c_str() : res.entry_name.c_str();
                 id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:ename]];
@@ -1572,9 +1720,81 @@ static bool compile_shader_from_dxbc_locked(Bo3MetalShader *sh, Bo3ShaderVariant
     return false;
 }
 
-bool bo3_shader_ensure_compiled(Bo3MetalShader *sh) {
-    if (!sh) return false;
-    if (sh->compiled.load(std::memory_order_acquire)) return sh->valid;
+// Build a compute shader's pipeline while it is being prepared (compile_mtx held, before the
+// release store of `compiled`), so a background preparation also removes the first-dispatch build.
+static void prebuild_cs_pso_locked(Bo3MetalShader *sh) {
+    if (sh->stage != BO3_STAGE_CS || !sh->device) return;
+    @autoreleasepool {
+        sh->cs_pso = bo3_pso_create_compute(sh->device->mtl_dev, sh->mtl_fn, nil, !sh->from_generic_metallib);
+    }
+}
+
+static bool find_binding_map(const std::string &name, Bo3BindingMap *out, bool *from_disk = nullptr) {
+    std::lock_guard<std::mutex> lk(g_sc_mtx);
+    auto it = g_reflected_cache.find(name);
+    if (it == g_reflected_cache.end()) return false;
+    if (out) *out = it->second;
+    if (from_disk) *from_disk = g_refl_disk_keys.count(name) != 0;
+    return true;
+}
+
+static void store_binding_map(const std::string &name, const Bo3BindingMap &map) {
+    g_refl_reflected.fetch_add(1, std::memory_order_relaxed);
+    bool inserted;
+    {
+        std::lock_guard<std::mutex> lk(g_sc_mtx);
+        inserted = g_reflected_cache.emplace(name, map).second;
+    }
+    if (inserted) refl_cache_note_new(name, map);
+}
+
+// Reflect a Generic.metallib VS and PS with one build of the pipeline they will probably be drawn
+// with. Metal keeps the compiled code, so this also pays for the first draw: one build, not three.
+static bool reflect_library_pair(const std::string &vs_name, const std::string &fs_name) {
+    @autoreleasepool {
+        id<MTLFunction> vs = library_function(vs_name), fs = library_function(fs_name);
+        if (!vs || !fs) return false;
+        MTLRenderPipelineDescriptor *d = bo3_recipes_predict(bo3_shader_family(fs_name), vs, fs, 1).firstObject;
+        if (!d) return false;
+        MTLRenderPipelineReflection *refl = nil;
+        if (!build_render_pipeline(g_sc_dev, d, &refl, nullptr) || !refl) return false;
+        Bo3BindingMap vs_map, fs_map;
+        bo3_binding_map_init(&vs_map);
+        bo3_binding_map_init(&fs_map);
+        note_vertex_inputs(vs, &vs_map);
+        apply_reflection_bindings(refl.vertexBindings, &vs_map);
+        apply_reflection_bindings(refl.fragmentBindings, &fs_map);
+        store_binding_map(vs_name, vs_map);
+        store_binding_map(fs_name, fs_map);
+        return true;
+    }
+}
+
+// Binding map of a Generic.metallib function: known already, or reflected now.
+static bool library_binding_map(Bo3ShaderStage stage, const std::string &name, id<MTLFunction> fn,
+                                const uint8_t *dxbc, size_t len, Bo3BindingMap *out) {
+    bool from_disk = false;
+    if (find_binding_map(name, out, &from_disk)) {
+        // Only hits whose entry was actually loaded from refl_cache_v1.bin (not same-session reuse)
+        if (from_disk) g_refl_disk_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (stage != BO3_STAGE_CS) {
+        const bool is_vs = stage == BO3_STAGE_VS;
+        const auto &partners = is_vs ? g_fs_by_base : g_vs_by_base;
+        auto it = partners.find(base_key(name));
+        if (it != partners.end() && reflect_library_pair(is_vs ? name : it->second, is_vs ? it->second : name)) {
+            return find_binding_map(name, out);
+        }
+    }
+    if (!reflect_generic_function(stage, name, fn, dxbc, len, out)) return false;
+    store_binding_map(name, *out);
+    return true;
+}
+
+// A worker does not record a failure, which can be a mere crash of Metal's compiler process. The draw then
+// tries again, and its result is final.
+static bool ensure_compiled_slow(Bo3MetalShader *sh) {
     std::lock_guard<std::mutex> lk(sh->compile_mtx);
     if (sh->compiled.load(std::memory_order_relaxed)) return sh->valid;
 
@@ -1585,36 +1805,12 @@ bool bo3_shader_ensure_compiled(Bo3MetalShader *sh) {
         size_t len = sh->dxbc_bytes.size();
         id<MTLFunction> fn = nil;
         @autoreleasepool {
-            fn = [g_generic_lib newFunctionWithName:[NSString stringWithUTF8String:mtl_name.c_str()]];
+            fn = library_function(mtl_name);
         }
         if (fn) {
             Bo3BindingMap bm;
-            bool cached = false, from_disk = false;
-            {
-                std::lock_guard<std::mutex> slk(g_sc_mtx);
-                auto it = g_reflected_cache.find(mtl_name);
-                if (it != g_reflected_cache.end()) {
-                    bm = it->second;
-                    cached = true;
-                    from_disk = g_refl_disk_keys.count(mtl_name) != 0;
-                }
-            }
-            bool ok = cached;
-            if (cached) {
-                // Only hits whose entry was actually loaded from refl_cache_v1.bin (not same-session reuse)
-                if (from_disk) g_refl_disk_hits.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                ok = reflect_generic_function(sh->stage, mtl_name, fn, dxbc, len, &bm);
-                g_refl_reflected.fetch_add(1, std::memory_order_relaxed);
-                if (ok) {
-                    bool inserted;
-                    {
-                        std::lock_guard<std::mutex> slk(g_sc_mtx);
-                        inserted = g_reflected_cache.emplace(mtl_name, bm).second;
-                    }
-                    if (inserted) refl_cache_note_new(mtl_name, bm);
-                }
-            }
+            bool ok = library_binding_map(sh->stage, mtl_name, fn, dxbc, len, &bm);
+            if (!ok && t_prewarm_worker) return false;
             if (ok && !generic_hit_compatible(sh->stage, fn, bm, dxbc, len)) {
                 static std::atomic<int> rej{0};
                 if (rej.fetch_add(1, std::memory_order_relaxed) < 20) {
@@ -1636,6 +1832,7 @@ bool bo3_shader_ensure_compiled(Bo3MetalShader *sh) {
                 bo3_shader_cache_vs_inputs(fn, &sh->vs_input_mask, sh->vs_input_fmt);
                 sh->from_generic_metallib = true;
                 sh->valid = true;
+                prebuild_cs_pso_locked(sh);
                 sh->compiled.store(true, std::memory_order_release);
                 return true;
             }
@@ -1649,15 +1846,31 @@ bool bo3_shader_ensure_compiled(Bo3MetalShader *sh) {
     Bo3ShaderVariant v;
     if (compile_shader_from_dxbc_locked(sh, &v)) {
         sh->mtl_fn = v.mtl_fn;
-        sh->cs_pso = nil;
         sh->bindings = v.bindings;
         sh->vs_input_mask = v.vs_input_mask;
         memcpy(sh->vs_input_fmt, v.vs_input_fmt, sizeof(sh->vs_input_fmt));
         sh->from_generic_metallib = false;
         sh->valid = true;
+        prebuild_cs_pso_locked(sh);
+    } else if (t_prewarm_worker) {
+        return false;
     }
     sh->compiled.store(true, std::memory_order_release);
     return sh->valid;
+}
+
+bool bo3_shader_ensure_compiled(Bo3MetalShader *sh) {
+    if (!sh) return false;
+    if (sh->compiled.load(std::memory_order_acquire)) return sh->valid;
+    if (t_prewarm_worker || t_in_shader_prep) return ensure_compiled_slow(sh);
+    // A game thread needs this shader now: everything below, including waiting for a prewarm
+    // worker that is already preparing it, delays the current frame.
+    StallScope stall(g_stall_shader_ns, g_stall_shader_n);
+    PriorityLoan loan(sh->name);
+    t_in_shader_prep = true;
+    const bool ok = ensure_compiled_slow(sh);
+    t_in_shader_prep = false;
+    return ok;
 }
 
 const Bo3ShaderVariant *bo3_shader_get_fallback(Bo3MetalShader *sh, int which) {
@@ -1668,12 +1881,377 @@ const Bo3ShaderVariant *bo3_shader_get_fallback(Bo3MetalShader *sh, int which) {
     v.attempted = true;
     // Variant 0 (plain translation) is only meaningful when the primary came from Generic.metallib
     if ((which == 0 && !sh->from_generic_metallib) || sh->dxbc_bytes.size() < 32) return nullptr;
+    StallScope stall(g_stall_shader_ns, g_stall_shader_n); // only draws request fallbacks
     if (!compile_shader_from_dxbc_locked(sh, &v, which == 1)) {
         v.valid = false;
         return nullptr;
     }
     v.unique_id = g_next_shader_uid.fetch_add(1, std::memory_order_relaxed); // stable, allocated once
     return &v;
+}
+
+// =========================================================================
+// Background shader preparation (prewarm)
+// =========================================================================
+// BO3 creates its shaders while a level loads but binds most of them only when a material first
+// appears on screen. Preparing a shader (Generic.metallib lookup + reflection, or DXBC->MSL
+// translation + Metal front-end compile) and building its pipeline used to happen right there, on the
+// render thread. A few workers now do that work ahead of time, in this order:
+//   1. Created shaders that Generic.metallib contains, each pair with the pipelines it will probably
+//      be drawn with (pipeline_recipes.h).
+//   2. Created shaders that need a translation, as on Workshop maps. These take 0.3 to 1.5 s each and
+//      most belong to debug views the game never draws, so only families that have been drawn count,
+//      newest shader first. The others are parked until their family is drawn.
+//   3. The rest of Generic.metallib, so that levels loaded later find their shaders compiled. That is
+//      under a minute of work in the first session and about 0.1 s once Metal's cache has them.
+// The last two are guesses: they run at utility priority, leave one worker free and pause while a game
+// thread is building something itself or did so within the last 100 ms.
+// The render thread still prepares a shader on demand when it gets there first (the per-shader mutex
+// makes the two paths exclusive) and always builds its own render pipelines, so output is identical;
+// only the timing moves. BO3MAC_SHADER_PREWARM=0 restores fully lazy preparation.
+namespace {
+constexpr uint64_t kPrewarmQuietNs = 100000000ULL;
+constexpr unsigned kPrewarmTranslators = 2;
+constexpr size_t   kPrewarmSweepMin = 512;
+
+// A pixel shader and the vertex shader it will be drawn with, or a single shader (vs is null).
+struct Bo3PrewarmJob {
+    Bo3MetalShader *sh = nullptr, *vs = nullptr; // the job co-owns both
+};
+struct Bo3Prewarm {
+    std::mutex mtx;
+    std::condition_variable work_cv, idle_cv;
+    unsigned workers = 0, active = 0, guessing = 0, translating = 0;
+    std::atomic<bool> stopping{false}; // process exit: finish the current build, start no other
+    // The game creates a material's vertex shader right before its pixel shaders.
+    Bo3MetalShader *last_vs = nullptr;
+    bool last_vs_paired = false;
+    std::deque<Bo3PrewarmJob> matched;
+    std::vector<Bo3PrewarmJob> translate; // newest last
+    std::unordered_map<std::string, std::vector<Bo3PrewarmJob>> parked; // by family
+    size_t parked_jobs = 0, sweep_at = kPrewarmSweepMin;
+    std::vector<std::string> library; // function names, next one last
+    // What the active workers are doing, for PriorityLoan. Every build on a game thread takes this lock.
+    // Unlike a mutex, it passes that thread's priority on to a worker that holds it.
+    struct InHand { pthread_t thread; std::string ps, vs; }; // base_key()s
+    os_unfair_lock in_hand_lock = OS_UNFAIR_LOCK_INIT;
+    std::vector<InHand> in_hand;
+    uint64_t library_start_ns = 0;    // 0: the first pass has been reported
+    bool idle() const { return matched.empty() && translate.empty() && library.empty() && active == 0; }
+};
+} // namespace
+
+static Bo3Prewarm *const g_pw = new Bo3Prewarm(); // leaked: detached workers outlive static destructors
+
+PriorityLoan::PriorityLoan(const std::string &function_name) {
+    const std::string key = base_key(function_name);
+    if (key.empty()) return;
+    os_unfair_lock_lock(&g_pw->in_hand_lock);
+    for (const Bo3Prewarm::InHand &h : g_pw->in_hand) {
+        if (h.ps != key && h.vs != key) continue;
+        if (pthread_override_t loan = pthread_override_qos_class_start_np(h.thread, QOS_CLASS_USER_INTERACTIVE, 0)) loans.push_back(loan);
+    }
+    os_unfair_lock_unlock(&g_pw->in_hand_lock);
+}
+
+static bool prewarm_enabled() {
+    static const bool on = [] {
+        const char *s = getenv("BO3MAC_SHADER_PREWARM");
+        return !(s && strcmp(s, "0") == 0);
+    }();
+    return on;
+}
+
+static unsigned prewarm_worker_count() {
+    if (const char *s = getenv("BO3MAC_SHADER_PREWARM_THREADS")) {
+        int n = atoi(s);
+        if (n >= 1 && n <= 16) return (unsigned)n;
+    }
+    // Default to the efficiency-core count (clamped), leaving performance cores to the game.
+    int ecores = 0;
+    size_t sz = sizeof(ecores);
+    if (sysctlbyname("hw.perflevel1.logicalcpu", &ecores, &sz, nullptr, 0) != 0 || ecores <= 0) {
+        ecores = (int)[[NSProcessInfo processInfo] activeProcessorCount] / 3;
+    }
+    return (unsigned)std::clamp(ecores, 2, 4);
+}
+
+static bool game_thread_building() {
+    if (g_stall_active.load(std::memory_order_relaxed)) return true;
+    const uint64_t last = g_stall_last_end_ns.load(std::memory_order_relaxed), now = dc_now_ns();
+    return last && now < last + kPrewarmQuietNs;
+}
+
+static bool in_library(const Bo3MetalShader *sh) { return !sh->pending_generic_name.empty(); }
+
+static void prewarm_drop(const Bo3PrewarmJob &job) {
+    if (job.vs) shader_drop_owner(job.vs);
+    shader_drop_owner(job.sh);
+}
+
+// Only this job still holds job.sh: the game released it before anything needed it. (job.vs does not
+// matter, because other jobs may hold the same vertex shader.)
+static bool prewarm_released(const Bo3PrewarmJob &job) { return job.sh->owners.load(std::memory_order_acquire) == 1; }
+
+// Compile the pipelines this pair will probably be drawn with and drop them: Metal keeps the code.
+static void prebuild_pipelines(id<MTLFunction> vs, id<MTLFunction> fs, const std::string &fs_name) {
+    for (MTLRenderPipelineDescriptor *d in bo3_recipes_predict(bo3_shader_family(fs_name), vs, fs, SIZE_MAX)) {
+        if (g_pw->stopping.load(std::memory_order_relaxed)) return;
+        if ([g_sc_dev newRenderPipelineStateWithDescriptor:d error:nil]) {
+            g_pw_pipelines.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+static void prewarm_run(const Bo3PrewarmJob &job) {
+    const bool released = prewarm_released(job);
+    // Reflect these two together. By name alone, library_binding_map could pair them with other shaders.
+    if (!released && job.vs && in_library(job.vs) && in_library(job.sh) &&
+        !(find_binding_map(job.vs->pending_generic_name, nullptr) &&
+          find_binding_map(job.sh->pending_generic_name, nullptr))) {
+        reflect_library_pair(job.vs->pending_generic_name, job.sh->pending_generic_name);
+    }
+    bool prepared = false;
+    for (Bo3MetalShader *sh : {job.vs, job.sh}) {
+        if (!sh) continue;
+        if (released || sh->compiled.load(std::memory_order_acquire)) {
+            g_pw_skipped.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        bo3_shader_ensure_compiled(sh);
+        g_pw_done.fetch_add(1, std::memory_order_relaxed);
+        prepared = true;
+    }
+    auto usable = [](const Bo3MetalShader *sh) { return sh && sh->compiled.load(std::memory_order_acquire) && sh->valid; };
+    // Nothing prepared here: the render thread was faster and is building the pipeline as well.
+    if (prepared && usable(job.vs) && usable(job.sh)) {
+        prebuild_pipelines(job.vs->mtl_fn, job.sh->mtl_fn, job.sh->name);
+    }
+}
+
+static void prewarm_library_function(const std::string &name) {
+    const Bo3ShaderStage stage = name[0] == 'v' ? BO3_STAGE_VS : name[0] == 'f' ? BO3_STAGE_PS : BO3_STAGE_CS;
+    id<MTLFunction> fn = library_function(name);
+    Bo3BindingMap map;
+    if (!fn || !library_binding_map(stage, name, fn, nullptr, 0, &map) || stage != BO3_STAGE_PS) return;
+    auto partner = g_vs_by_base.find(base_key(name));
+    if (partner == g_vs_by_base.end()) return;
+    id<MTLFunction> vs = library_function(partner->second);
+    if (vs && library_binding_map(BO3_STAGE_VS, partner->second, vs, nullptr, 0, &map)) prebuild_pipelines(vs, fn, name);
+}
+
+static void *prewarm_worker_main(void *) {
+    t_prewarm_worker = true;
+    pthread_setname_np("bo3mac.shader-prewarm");
+    qos_class_t priority = QOS_CLASS_UTILITY; // as created
+    std::unique_lock<std::mutex> lk(g_pw->mtx);
+    for (;;) {
+        Bo3PrewarmJob job;
+        std::string name;
+        bool translating;
+        for (;;) {
+            translating = false;
+            const bool stopping = g_pw->stopping.load(std::memory_order_relaxed);
+            if (!stopping && !g_pw->matched.empty()) {
+                job = g_pw->matched.front();
+                g_pw->matched.pop_front();
+                break;
+            }
+            translating = !g_pw->translate.empty() && g_pw->translating < kPrewarmTranslators;
+            const bool may_guess = !stopping && g_pw->guessing < std::max(1u, g_pw->workers - 1);
+            if (!may_guess || !(translating || !g_pw->library.empty())) {
+                g_pw->work_cv.wait(lk);
+            } else if (game_thread_building()) {
+                g_pw->work_cv.wait_for(lk, std::chrono::milliseconds(20));
+            } else {
+                if (translating) {
+                    job = g_pw->translate.back();
+                    g_pw->translate.pop_back();
+                } else {
+                    name = std::move(g_pw->library.back());
+                    g_pw->library.pop_back();
+                }
+                break;
+            }
+        }
+        const bool guess = translating || !job.sh;
+        g_pw->active++;
+        g_pw->guessing += guess;
+        g_pw->translating += translating;
+        lk.unlock();
+        Bo3Prewarm::InHand mine{pthread_self(), base_key(job.sh ? job.sh->name : name), job.vs ? base_key(job.vs->name) : ""};
+        os_unfair_lock_lock(&g_pw->in_hand_lock);
+        g_pw->in_hand.push_back(std::move(mine));
+        os_unfair_lock_unlock(&g_pw->in_hand_lock);
+        const qos_class_t wanted = guess ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT;
+        if (wanted != priority && pthread_set_qos_class_self_np(wanted, 0) == 0) priority = wanted;
+        @autoreleasepool {
+            if (job.sh) {
+                prewarm_run(job);
+                prewarm_drop(job);
+            } else {
+                prewarm_library_function(name);
+            }
+        }
+        os_unfair_lock_lock(&g_pw->in_hand_lock);
+        std::erase_if(g_pw->in_hand, [](const Bo3Prewarm::InHand &h) { return pthread_equal(h.thread, pthread_self()); });
+        os_unfair_lock_unlock(&g_pw->in_hand_lock);
+        lk.lock();
+        g_pw->active--;
+        g_pw->guessing -= guess;
+        g_pw->translating -= translating;
+        if (guess) g_pw->work_cv.notify_one(); // another guess may start now
+        if (g_pw->library.empty() && g_pw->guessing == g_pw->translating && g_pw->library_start_ns) {
+            fprintf(stderr, "[shader-cache] stock shader library prepared: %llu pipelines after %.1f s\n",
+                    (unsigned long long)g_pw_pipelines.load(std::memory_order_relaxed),
+                    (double)(dc_now_ns() - std::exchange(g_pw->library_start_ns, 0)) / 1e9);
+            fflush(stderr);
+        }
+        if (g_pw->idle() || g_pw->stopping) g_pw->idle_cv.notify_all();
+    }
+    return nullptr;
+}
+
+// Runs before the disk cache's own atexit flush (registered earlier), so reflection results from the
+// last jobs are still saved. The wait is bounded, because a translation can take over a second.
+static void prewarm_stop_atexit(void) {
+    std::unique_lock<std::mutex> lk(g_pw->mtx);
+    g_pw->stopping = true;
+    g_pw->idle_cv.wait_for(lk, std::chrono::milliseconds(500), [] { return g_pw->active == 0; });
+}
+
+static void prewarm_start() {
+    std::lock_guard<std::mutex> lk(g_pw->mtx);
+    const unsigned n = prewarm_worker_count();
+    for (unsigned i = 0; i < n; i++) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, 0);
+        pthread_t th;
+        if (pthread_create(&th, &attr, prewarm_worker_main, nullptr) == 0) g_pw->workers++;
+        pthread_attr_destroy(&attr);
+    }
+    fprintf(stderr, "[shader-cache] background shader preparation: %u worker(s)\n", g_pw->workers);
+    fflush(stderr);
+    if (g_pw->workers == 0) return;
+    // Taken from the back: pixel shaders of families known to be drawn first, each with its partner.
+    for (const std::string &name : g_generic_names) {
+        if (name[0] == 'c' || (name[0] == 'v' && !g_fs_by_base.count(base_key(name)))) g_pw->library.push_back(name);
+    }
+    for (const bool known : {false, true}) {
+        for (const auto &[family, names] : g_fs_by_family) {
+            if (bo3_recipes_known(family) == known) g_pw->library.insert(g_pw->library.end(), names.begin(), names.end());
+        }
+    }
+    if (!g_pw->library.empty()) g_pw->library_start_ns = dc_now_ns();
+    atexit(prewarm_stop_atexit);
+}
+
+// mtx held. Jobs that lost their purpose go to `released`, to be dropped after unlocking.
+static void prewarm_submit_locked(const Bo3PrewarmJob &job, std::vector<Bo3PrewarmJob> *released) {
+    const bool matched = in_library(job.sh) && (!job.vs || in_library(job.vs));
+    const std::string family = matched ? std::string() : bo3_shader_family(job.sh->name);
+    if (matched || bo3_recipes_known(family)) {
+        g_pw_queued.fetch_add(job.vs ? 2 : 1, std::memory_order_relaxed);
+        if (matched) {
+            g_pw->matched.push_back(job);
+            return;
+        }
+        g_pw->translate.push_back(job);
+    } else {
+        g_pw->parked[family].push_back(job);
+        g_pw->parked_jobs++;
+    }
+    // Do not keep the shaders of earlier levels alive.
+    if (g_pw->translate.size() + g_pw->parked_jobs < g_pw->sweep_at) return;
+    auto sweep = [&](std::vector<Bo3PrewarmJob> &jobs) {
+        auto keep = std::stable_partition(jobs.begin(), jobs.end(), [](const Bo3PrewarmJob &j) { return !prewarm_released(j); });
+        released->insert(released->end(), keep, jobs.end());
+        jobs.erase(keep, jobs.end());
+        return jobs.size();
+    };
+    size_t left = sweep(g_pw->translate);
+    for (const Bo3PrewarmJob &j : *released) g_pw_skipped.fetch_add(j.vs ? 2 : 1, std::memory_order_relaxed);
+    g_pw->parked_jobs = 0;
+    for (auto &entry : g_pw->parked) g_pw->parked_jobs += sweep(entry.second);
+    left += g_pw->parked_jobs;
+    g_pw->sweep_at = std::max(kPrewarmSweepMin, left * 2);
+}
+
+static void prewarm_enqueue(Bo3MetalShader *sh) {
+    if (!sh || sh->compiled.load(std::memory_order_acquire) || !g_sc_dev || !prewarm_enabled()) return;
+    // The compute shaders missing from Generic.metallib belong to effects the Mac game does not have.
+    if (sh->stage == BO3_STAGE_CS && !in_library(sh)) return;
+    static std::once_flag once;
+    std::call_once(once, prewarm_start);
+    std::vector<Bo3PrewarmJob> released;
+    {
+        std::lock_guard<std::mutex> lk(g_pw->mtx);
+        if (g_pw->workers == 0) return;
+        sh->owners.fetch_add(1, std::memory_order_relaxed); // dropped by the worker
+        if (sh->stage == BO3_STAGE_VS) {
+            Bo3MetalShader *previous = std::exchange(g_pw->last_vs, sh);
+            const bool paired = std::exchange(g_pw->last_vs_paired, false);
+            if (previous && paired) released.push_back({previous});
+            else if (previous) prewarm_submit_locked({previous}, &released);
+        } else {
+            Bo3PrewarmJob job{sh};
+            if (sh->stage == BO3_STAGE_PS && g_pw->last_vs) {
+                job.vs = g_pw->last_vs;
+                job.vs->owners.fetch_add(1, std::memory_order_relaxed);
+                g_pw->last_vs_paired = true;
+            }
+            prewarm_submit_locked(job, &released);
+        }
+    }
+    g_pw->work_cv.notify_one();
+    for (const Bo3PrewarmJob &job : released) prewarm_drop(job);
+}
+
+// The game drew a family for the first time, or in a new state: more of its materials will follow.
+static void prewarm_family(const std::string &family) {
+    {
+        std::lock_guard<std::mutex> lk(g_pw->mtx);
+        if (g_pw->workers == 0) return;
+        if (auto it = g_pw->parked.find(family); it != g_pw->parked.end()) {
+            for (const Bo3PrewarmJob &job : it->second) {
+                g_pw_queued.fetch_add(job.vs ? 2 : 1, std::memory_order_relaxed);
+                g_pw->translate.push_back(job);
+            }
+            g_pw->parked_jobs -= it->second.size();
+            g_pw->parked.erase(it);
+        }
+        if (auto it = g_fs_by_family.find(family); it != g_fs_by_family.end()) {
+            g_pw->library.insert(g_pw->library.end(), it->second.begin(), it->second.end());
+        }
+    }
+    g_pw->work_cv.notify_all();
+}
+
+void bo3_pipeline_learn(const Bo3MetalShader *ps, MTLRenderPipelineDescriptor *drawn) {
+    const std::string family = bo3_shader_family(ps->name);
+    bool new_state = false;
+    if (!bo3_recipes_learn(family, drawn, &new_state)) return;
+    if (Bo3DiskCache *const dc = dc_get(); dc && dc->writable) {
+        dc->recipes_dirty.fetch_add(1, std::memory_order_relaxed);
+        dc->last_new_ns.store(dc_now_ns(), std::memory_order_relaxed);
+    }
+    if (new_state) prewarm_family(family);
+}
+
+bool bo3_shader_prewarm_wait_idle(uint32_t timeout_ms) {
+    std::vector<Bo3PrewarmJob> released;
+    std::unique_lock<std::mutex> lk(g_pw->mtx);
+    if (g_pw->workers == 0) return true;
+    if (g_pw->last_vs && !g_pw->last_vs_paired) { // no pixel shader is coming
+        prewarm_submit_locked({std::exchange(g_pw->last_vs, nullptr)}, &released);
+        g_pw->work_cv.notify_one();
+    }
+    const bool idle = g_pw->idle_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [] { return g_pw->idle(); });
+    lk.unlock();
+    for (const Bo3PrewarmJob &job : released) prewarm_drop(job);
+    return idle;
 }
 
 Bo3MetalShader *bo3_shader_cache_create(Bo3MetalDevice *dev, Bo3ShaderStage stage,
@@ -1728,6 +2306,7 @@ Bo3MetalShader *bo3_shader_cache_create(Bo3MetalDevice *dev, Bo3ShaderStage stag
                     h, mtl_name.c_str(), h, g_misses.load(), g_translated.load());
             fflush(stderr);
         }
+        prewarm_enqueue(sh);
         return sh;
     }
 
@@ -1736,6 +2315,7 @@ Bo3MetalShader *bo3_shader_cache_create(Bo3MetalDevice *dev, Bo3ShaderStage stag
     if (dump_all) dump_dxbc_file("dxbc_misses", mtl_name, dxbc, len);
     if (dxbc && len >= 32) {
         sh->compiled.store(false, std::memory_order_release);
+        prewarm_enqueue(sh);
     } else {
         sh->compiled.store(true, std::memory_order_release);
         if (m <= 20 || (m % 100) == 0) {

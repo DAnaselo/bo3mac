@@ -11,6 +11,9 @@ extern "C" {
 // guest-main pthread (with large native stack). Never returns until process exit.
 int bo3_mac_run_with_guest(int (*guest_fn)(int, char **), int argc, char **argv);
 
+// Gives the calling thread a fixed priority. Called once on each thread that a frame waits for.
+void bo3_raise_frame_thread(void);
+
 // Window class & Win32 window management
 void     bo3_win_register_class(const char *class_name, uint64_t wndproc_va);
 uint64_t bo3_win_create(GuestContext *ctx, uint64_t rsp,

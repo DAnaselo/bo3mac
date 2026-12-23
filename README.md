@@ -87,6 +87,10 @@ Measured over a **10-minute sustained Shadows of Evil Round 15** stress test (Sh
 | **TBDR Memory Traffic** | **308 MB load / 324 MB store** | **-48%** vs. pre-TBDR baseline (`~600+ MB/frame`) |
 | **Thermal Throttling** | **None** | Sustained on a fanless MacBook Air |
 
+**Less stutter.** Shaders and Metal pipelines are prepared in the background, before a material first appears. [How it works and what it saves](docs/metal-benchmark.md#shader-compilation-stutter).
+
+[Run the offscreen and installed-game benchmarks and review the M5 measurements](docs/metal-benchmark.md).
+
 > **Help expand the benchmark matrix!** If you test `bo3mac` on an M1, M2, M3, M4 Pro/Max, or M5 Mac (especially with uncapped FPS and 1% lows via `bash tools/run_bo3.sh --perf`), please open an issue or PR to share your numbers.
 
 ---
@@ -153,6 +157,10 @@ Settings are shared between `BO3 Mac.app` and the in-game overlay at `~/Library/
 ---
 
 ## Online Multiplayer, Zombies & Steam Workshop
+
+**Add maps without rebuilding.** Open **Workshop** in the launcher to browse Steam, open a Workshop URL or ID, or drop a trusted local map folder or ZIP. **F10 → Refresh Maps** rescans the launcher inventory. Restart BO3 to load newly installed content. See the [Workshop guide](docs/workshop.md) for supported layouts, compatibility checks and recovery.
+
+**Playing offline?** Mount the Steam library drive before launch. Installed Workshop maps appear below the stock maps in **Zombies → Change Map**. Open **Mods** on the main menu to select a mod. Offline discovery reads Steam’s local installation records once per game session.
 
 - **Steam Online:** Launch Steam first, then open `BO3 Mac.app`. Invite and join Steam friends normally in Zombies and Multiplayer.
 - **Steam Workshop Custom Maps & Mods:** Subscribe to custom maps and mods in Steam normally. `bo3mac` natively converts Windows Havok navigation meshes/volumes (`_navmesh.hkt` / `_navvolume.hkt`) in-process on ARM64 into `~/Library/Application Support/bo3mac/Physics/` (with SHA-256 cache receipts), fixes Aspyr's fatal GSC script-error override and Workshop preview texture crash, provides a game-root-sandboxed Lua `io.open` (`hksf_fopen`), and repairs known script issues (such as One Barrier Roulette V2). *(Note: the rare Workshop mod that loads a Windows-only `.dll` via Lua cannot execute Windows DLL code on macOS.)*

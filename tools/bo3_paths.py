@@ -70,7 +70,7 @@ def _parse_steam_library_folders(vdf_path: str) -> list[str]:
         return paths
     for m in re.finditer(r'"path"\s*"([^"]+)"', text):
         p = m.group(1).replace("\\\\", "\\")
-        if p and os.path.isdir(p):
+        if p:
             paths.append(p)
     return paths
 
@@ -97,9 +97,18 @@ def find_bo3_dir() -> str | None:
         if _is_valid_bo3_dir(cand):
             return cand
 
+    for root in steam_libraries():
+        cand = os.path.join(root, "steamapps", "common", "Call of Duty Black Ops III")
+        if _is_valid_bo3_dir(cand):
+            return cand
+    return None
+
+
+def steam_libraries():
     home = _home_dir()
     steam_root = os.path.join(home, "Library", "Application Support", "Steam")
-    library_roots: list[str] = [steam_root]
+    # Listed libraries are kept when their drive is missing, so callers can report it.
+    library_roots: list[str] = [steam_root] if os.path.lexists(steam_root) else []
     vdf = os.path.join(steam_root, "steamapps", "libraryfolders.vdf")
     library_roots.extend(_parse_steam_library_folders(vdf))
 
@@ -113,10 +122,7 @@ def find_bo3_dir() -> str | None:
         if real in seen:
             continue
         seen.add(real)
-        cand = os.path.join(root, "steamapps", "common", "Call of Duty Black Ops III")
-        if _is_valid_bo3_dir(cand):
-            return cand
-    return None
+        yield root
 
 
 def find_bo3_exe() -> str | None:

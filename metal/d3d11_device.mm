@@ -1433,6 +1433,10 @@ static SHIM_DEF(dev_create_input_layout) {
             }
         }
         il->elements.push_back(r);
+        if (r.attr_index >= 0 && r.attr_index < 31 && r.input_slot < 16) {
+            il->attr_mask |= 1u << r.attr_index;
+            il->slot_mask |= 1u << r.input_slot;
+        }
         hash ^= ((uint64_t)r.attr_index | ((uint64_t)r.mtl_format << 8) |
                  ((uint64_t)r.input_slot << 16) | ((uint64_t)r.byte_offset << 24) |
                  ((uint64_t)r.input_slot_class << 48));
