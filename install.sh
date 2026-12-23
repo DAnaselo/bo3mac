@@ -23,7 +23,7 @@ APP_DEST="/Applications/BO3 Mac.app"
 TMP_CLEANUP=()
 cleanup() {
     for p in "${TMP_CLEANUP[@]:-}"; do
-        [ -n "$p" ] && rm -rf "$p"
+        if [ -n "$p" ]; then rm -rf "$p"; fi  # "&&" would become the exit status
     done
 }
 trap cleanup EXIT
