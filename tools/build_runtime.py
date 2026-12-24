@@ -31,6 +31,8 @@ SOURCES = [
     "runtime/havok_convert.c",
     "runtime/nav_convert.c",
     "runtime/script_fixes.c",
+    "runtime/workshop_text.c",
+    "runtime/workshop_media.mm",
     "runtime/workshop_mac.c",
     "runtime/stream_sort.cpp",
     "metal/com_thunks.mm",

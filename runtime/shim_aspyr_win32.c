@@ -346,7 +346,7 @@ static int bo3_resolve_path_ex(const char *win_path, char *out, size_t out_sz, i
     return 0;
 }
 
-static void bo3_resolve_path(const char *win_path, char *out, size_t out_sz) {
+void bo3_resolve_path(const char *win_path, char *out, size_t out_sz) {
     bo3_resolve_path_ex(win_path, out, out_sz, 0);
 }
 

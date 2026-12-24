@@ -32,6 +32,18 @@ int bo3_nav_cache_valid(const char *p, const NavMeshData *m, const NavVolumeData
 int bo3_convert_nav(const NavMeshData *m, const NavVolumeData *v, const char *p, char *e, size_t n) {
     (void)m; (void)v; (void)p; converts++; snprintf(e, n, "stand-in"); return convert_ok;
 }
+// The icon and description hooks in the same file; nothing here calls them (tests/workshop does).
+GuestRet orig_g_100e48936(SHIM_PARAMS) { SHIM_UNUSED_ALL(); abort(); }
+GuestRet orig_g_101407f6f(SHIM_PARAMS) { SHIM_UNUSED_ALL(); abort(); }
+GuestRet g_100f97d97(SHIM_PARAMS) { SHIM_UNUSED_ALL(); abort(); }
+GuestRet g_100f97d69(SHIM_PARAMS) { SHIM_UNUSED_ALL(); abort(); }
+GuestRet g_10126dd76(SHIM_PARAMS) { SHIM_UNUSED_ALL(); abort(); }
+GuestFn bo3_resolve(uint64_t va, GuestContext *ctx) { (void)va; (void)ctx; abort(); }
+void bo3_resolve_path(const char *in, char *out, size_t n) { (void)in; (void)out; (void)n; abort(); }
+uint8_t *bo3_workshop_load_image(const char *p, uint32_t *w, uint32_t *h) { (void)p; (void)w; (void)h; abort(); }
+char *bo3_workshop_read_description(const char *p) { (void)p; abort(); }
+size_t bo3_workshop_plain_text(const char *s, char *d, size_t n) { (void)s; (void)d; (void)n; abort(); }
+
 int fix_roulette_callbacks(const char *n, void *b, size_t l) { (void)n; (void)b; (void)l; return 0; }
 
 static double seconds;

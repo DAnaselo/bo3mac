@@ -12,6 +12,9 @@ WRAP_VAS = [
     "0x101345b12",  # DB_FindXAssetHeader (Roulette V2 script callback fix)
     "0x100f16d9a",  # Com_GetBuildIntField (Mac! compatibility probe)
     "0x1015273cb",  # insertion sort of the texture streamer (runtime/stream_sort.cpp)
+    "0x100e4a26c",  # load_workshop_texture (custom map icons; Aspyr's PNG loader always crashes)
+    "0x100e48936",  # workshop.json reader (whole descriptions, as plain text)
+    "0x101407f6f",  # Lua string field setter (hands the menu the whole description)
 ]
 
 # Always-on Workshop mods & custom maps fixes (applied in both cross-play and stock v98 modes).
@@ -21,8 +24,6 @@ WORKSHOP_PATCHES = [
     (0x11a2392, "01",         "00",         "Scr_ErrorInternal non-fatal (g_1011a2292)"),
     # Lua_CmdParseArgs: early ret prevents crashes in Workshop mods parsing Lua commands.
     (0x1408cf9, "55",         "c3",         "Lua_CmdParseArgs crash fix (g_101408cf9)"),
-    # load_workshop_texture: Aspyr's PNG->texture loader crashes on Workshop previews; return NULL cleanly.
-    (0x0e4a26c, "554889e5",   "31c0c390",   "load_workshop_texture -> NULL (g_100e4a26c)"),
     # HKAI_InitMapData: force strcmp(mapname, "cp_mi_cairo_infection2") -> 0 (matching upstream BO3MacFix)
     # so every map uses Aspyr's two-file disk .hkt load path compatible with converted custom nav files.
     (0x0e09f68, "e82bdd8100", "b800000000", "HKAI_InitMapData DemonWithinCheck -> 0 (g_100e09aa9)"),
