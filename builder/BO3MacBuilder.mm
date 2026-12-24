@@ -304,6 +304,7 @@ static CGFloat text_height(NSTextField *tf, CGFloat width) {
     NSInteger            _secondsLeft;     // -1: not known
     NSString            *_failure;         // first line shown in the footer, all of it in the log
     NSString            *_builtApp;
+    NSControlStateValue  _builtCrossplay;  // the choice the running or last build was started with
     BOOL                 _stopped;
     id                   _activity;
 }
@@ -366,7 +367,8 @@ static CGFloat text_height(NSTextField *tf, CGFloat width) {
     _optionsCard = [[CardView alloc] initWithNumber:3 title:@"Online play"];
     [_optionsCard setStatus:StatusGood  // set up already: nothing here has to be done
                        text:@"Join lobbies hosted on Windows. Turn this off only to play with the original Mac version."];
-    _crossplayBtn = [NSButton checkboxWithTitle:@"Cross-play with Windows players" target:nil action:nil];
+    _crossplayBtn = [NSButton checkboxWithTitle:@"Cross-play with Windows players" target:self
+                                         action:@selector(onCrossplay:)];
     _crossplayBtn.state = NSControlStateValueOn;
     _crossplayBtn.frame = NSMakeRect(0, 0, 100, 20);
     _optionsCard.controls = _crossplayBtn;
@@ -524,6 +526,7 @@ static CGFloat text_height(NSTextField *tf, CGFloat width) {
     }
     _gameCheck++;
     _gameDir.clear();
+    _builtApp = nil;
     _phase = PhaseReady;
     [_gameCard setStatus:StatusBad
                     text:bo3::is_windows_copy(chosen)
@@ -538,6 +541,7 @@ static CGFloat text_height(NSTextField *tf, CGFloat width) {
     const NSUInteger check = ++_gameCheck;
     const std::string folder = dir;
     _gameDir.clear();
+    _builtApp = nil;
     _phase = PhaseReady;
     [_gameCard setStatus:StatusBusy text:@"Checking the game’s files…"];
     [self refresh];
@@ -624,7 +628,8 @@ static CGFloat text_height(NSTextField *tf, CGFloat width) {
     NSString *work = ns(bo3::home_dir() + "/Library/Caches/BO3 Mac Builder");
     NSMutableArray<NSString *> *args = [@[ @"-B", script, @"--events", @"--discard-work",
                                            @"--game-dir", ns(_gameDir), @"--work-dir", work ] mutableCopy];
-    if (_crossplayBtn.state != NSControlStateValueOn) [args addObject:@"--no-crossplay"];
+    _builtCrossplay = _crossplayBtn.state;
+    if (_builtCrossplay != NSControlStateValueOn) [args addObject:@"--no-crossplay"];
 
     NSMutableDictionary *env = [[NSProcessInfo processInfo].environment mutableCopy];
     env[@"DEVELOPER_DIR"] = _developerDir;
@@ -754,6 +759,14 @@ static CGFloat text_height(NSTextField *tf, CGFloat width) {
         case PhaseDone:     [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:_builtApp]]; break;
         default:            [self startBuild]; break;
     }
+}
+
+// Offers Play only while the finished app matches the choice on screen.
+- (void)onCrossplay:(id)sender {
+    (void)sender;
+    if (!_builtApp || _phase == PhaseBuilding) return;
+    _phase = _crossplayBtn.state == _builtCrossplay ? PhaseDone : PhaseReady;
+    [self refresh];
 }
 
 - (void)onShowInFinder:(id)sender {

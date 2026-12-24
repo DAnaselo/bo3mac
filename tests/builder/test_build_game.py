@@ -3,6 +3,7 @@
 
 Run: python3 -m unittest discover -s tests/builder
 """
+import fcntl
 import json
 import os
 import shutil
@@ -256,6 +257,32 @@ class BuildGameTest(unittest.TestCase):
         self.build()
         self.assertEqual(self.read(path), f"# comment\nmetalfx=0\ngame_dir={self.game}\ncache_dir={self.work}\n")
 
+    def test_settings_replace_every_copy_of_a_key(self):
+        path = os.path.join(self.home, "Library/Application Support/bo3mac/settings.ini")
+        self.write(path, "game_dir=/first\nmetalfx=0\ngame_dir=/last\n")  # readers use the last one
+        self.build("--discard-work")
+        self.assertEqual(self.read(path), f"game_dir={self.game}\nmetalfx=0\ngame_dir={self.game}\n")
+
+    def test_waits_for_another_install_to_finish(self):
+        other = os.path.join(os.path.dirname(self.app), ".BO3 Mac.app.new", "from another build")
+        self.write(other, "")
+        lock_path = os.path.join(self.home, "Library/Application Support/bo3mac/.install.lock")
+        self.write(lock_path, "")
+        with open(lock_path) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = self.start()
+            with proc.stdin, proc.stdout:
+                for line in proc.stdout:
+                    if "Installing" in line:
+                        break
+                time.sleep(0.5)
+                self.assertTrue(os.path.exists(other))
+                self.assertFalse(os.path.exists(self.app))
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                rest = proc.stdout.read()
+            self.assertEqual(proc.wait(), 0, rest)
+        self.assertEqual(os.listdir(os.path.dirname(self.app)), ["BO3 Mac.app"])
+
     def test_discarding_leaves_other_files_in_the_work_folder(self):
         self.write(os.path.join(self.work, "mine.txt"), "")
         self.build("--discard-work")
@@ -359,7 +386,7 @@ int main(int argc, char **argv) {
         with open(os.path.join(steam, "libraryfolders.vdf"), "w") as f:
             f.write('"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/gone"\n\t}\n'
                     f'\t"1"\n\t{{\n\t\t"path"\t\t"{self.library}"\n\t}}\n}}\n')
-        self.assertEqual(self.run_it("--auto", HOME=self.tmp)[0], self.game)
+        self.assertEqual(self.run_it("--auto", HOME=self.tmp, BO3_GAME_DIR="")[0], self.game)
 
 
 class ConstantsTest(unittest.TestCase):

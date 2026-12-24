@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -381,6 +382,12 @@ class Build:
         self.report.step(f"Installing in {parent}", 0.98)
         os.makedirs(parent, exist_ok=True)
 
+        # ./install.sh and the Builder have their own work folders, but install in the same place.
+        with user_lock(".install.lock"):
+            self.replace_app(app, parent, dest)
+        return dest
+
+    def replace_app(self, app: str, parent: str, dest: str) -> None:
         # The old app is replaced only once the new one is complete and next to it.
         incoming = os.path.join(parent, f".{os.path.basename(dest)}.new")
         outgoing = os.path.join(parent, f".{os.path.basename(dest)}.old")
@@ -404,7 +411,6 @@ class Build:
                 f"System Settings > Privacy & Security > App Management, then build again.\n{e}"
             )
         shutil.rmtree(outgoing, ignore_errors=True)
-        return dest
 
     def discard_work(self) -> None:
         """Remove the build's own files, and the folder if nothing else is in it."""
@@ -452,21 +458,35 @@ def copy_plain(src: str, dst: str) -> str:
     return dst
 
 
+def settings_folder() -> str:
+    folder = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "bo3mac")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+@contextlib.contextmanager
+def user_lock(name: str):
+    """Hold a lock shared by everything of bo3mac this user runs."""
+    with open(os.path.join(settings_folder(), name), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def save_settings(values: dict[str, str]) -> None:
     """Set keys in the settings.ini shared with BO3 Mac.app and the in-game overlay."""
-    folder = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "bo3mac")
-    path = os.path.join(folder, "settings.ini")
-    os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, ".settings.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        left = dict(values)
+    path = os.path.join(settings_folder(), "settings.ini")
+    with user_lock(".settings.lock"):
+        found = set()
         lines = []
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     key = line.split("=", 1)[0].strip()
-                    lines.append(f"{key}={left.pop(key)}\n" if key in left else line.rstrip("\n") + "\n")
-        lines += [f"{k}={v}\n" for k, v in left.items()]
+                    if key in values:  # every copy of it: the readers use the last one
+                        found.add(key)
+                        line = f"{key}={values[key]}"
+                    lines.append(line.rstrip("\n") + "\n")
+        lines += [f"{k}={v}\n" for k, v in values.items() if k not in found]
         tmp = f"{path}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
             f.writelines(lines)
