@@ -309,6 +309,53 @@ class BuildGameTest(unittest.TestCase):
             with build_game.user_lock(".install.lock", procs.check):
                 self.fail("went on to install")
 
+    def test_stopping_during_the_final_copy_keeps_the_old_app(self):
+        parent, new = os.path.dirname(self.app), self.path("stage", "BO3 Mac.app")
+        self.write(os.path.join(self.app, "old"), "")
+        self.write(os.path.join(new, "new"), "")
+        procs = build_game.Processes()
+        args = build_game.parse_args(["--game-dir", self.game, "--work-dir", self.work])
+        build = build_game.Build(args, build_game.Reporter(True), procs)
+
+        def copy_to_another_disk(src, dst):
+            shutil.copytree(src, dst)
+            procs.stop()
+
+        with mock.patch.object(shutil, "move", copy_to_another_disk), self.assertRaises(build_game.Cancelled):
+            build.replace_app(new, parent, self.app)
+        self.assertEqual(os.listdir(parent), ["BO3 Mac.app"])
+        self.assertEqual(os.listdir(self.app), ["old"])
+
+    def test_the_app_and_its_game_folder_are_saved_as_one_install(self):
+        folder = os.path.join(self.home, "Library/Application Support/bo3mac")
+        self.write(os.path.join(folder, ".settings.lock"), "")
+        with open(os.path.join(folder, ".settings.lock")) as settings_lock:
+            fcntl.flock(settings_lock, fcntl.LOCK_EX)
+            proc = self.start("--discard-work")
+            self.addCleanup(proc.kill)
+            with proc.stdin, proc.stdout:
+                deadline = time.monotonic() + 30
+                while not os.path.exists(self.app) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                time.sleep(0.3)
+                with open(os.path.join(folder, ".install.lock")) as install_lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(install_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertTrue(os.listdir(os.path.join(self.work, "core_shards")))  # kept until all is saved
+                fcntl.flock(settings_lock, fcntl.LOCK_UN)
+                rest = proc.stdout.read()
+            self.assertEqual(proc.wait(), 0, rest)
+        self.assertIn(f"game_dir={self.game}\n", self.read(os.path.join(folder, "settings.ini")))
+
+    def test_a_line_break_in_a_path_cannot_add_settings(self):
+        odd = self.path("Steam\nfriends_only=0")
+        os.rename(self.game, odd)
+        self.game = odd
+        code, events = self.build()
+        self.assertEqual(code, 1, events)
+        self.assertIn("line break", events[-1]["text"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, "Library/Application Support/bo3mac/settings.ini")))
+
     def test_discarding_leaves_other_files_in_the_work_folder(self):
         self.write(os.path.join(self.work, "mine.txt"), "")
         self.build("--discard-work")

@@ -195,6 +195,10 @@ class Build:
 
     def prepare(self) -> None:
         self.report.step("Checking your game", 0.0)
+        if any(c in path for path in (self.args.game_dir, self.work) for c in "\r\n"):
+            # settings.ini has one setting per line: the rest of the name would become another one.
+            raise BuildError("The path to the game or the build files contains a line break.\n"
+                             "Rename the folder that has it, then try again.")
         if not os.path.isfile(self.game_exe):
             raise BuildError(f"Black Ops III was not found in {self.args.game_dir}.")
         free = shutil.disk_usage(self.work).free
@@ -385,9 +389,14 @@ class Build:
         self.report.step(f"Installing in {parent}", 0.98)
         os.makedirs(parent, exist_ok=True)
 
+        settings = {"game_dir": self.args.game_dir}
+        if not self.args.discard_work:
+            settings["cache_dir"] = self.work
         # ./install.sh and the Builder have their own work folders, but install in the same place.
+        # The settings belong to the install: the app must play the game folder it was built from.
         with user_lock(".install.lock", self.procs.check):
             self.replace_app(app, parent, dest)
+            save_settings(settings)
         return dest
 
     def replace_app(self, app: str, parent: str, dest: str) -> None:
@@ -398,7 +407,8 @@ class Build:
             shutil.rmtree(leftover, ignore_errors=True)
         had_old = os.path.lexists(dest)
         try:
-            shutil.move(app, incoming)
+            shutil.move(app, incoming)  # copies if the work folder is on another disk
+            self.procs.check()  # from here on the install is completed
             if had_old:
                 os.rename(dest, outgoing)
             try:
@@ -408,11 +418,12 @@ class Build:
                     os.rename(outgoing, dest)
                 raise
         except PermissionError as e:
-            shutil.rmtree(incoming, ignore_errors=True)
             raise BuildError(
                 f"macOS did not allow replacing {dest}.\nMove the old BO3 Mac to the Trash, or allow the Builder in "
                 f"System Settings > Privacy & Security > App Management, then build again.\n{e}"
             )
+        finally:
+            shutil.rmtree(incoming, ignore_errors=True)
         shutil.rmtree(outgoing, ignore_errors=True)
 
     def discard_work(self) -> None:
@@ -440,13 +451,10 @@ class Build:
             self.translate(0.02, 0.85)
             self.link(0.86)
             dest = self.install(self.assemble())
-            settings = {"game_dir": self.args.game_dir}
             if self.args.discard_work:
                 self.discard_work()
             else:
                 shutil.rmtree(self.stage, ignore_errors=True)
-                settings["cache_dir"] = self.work
-            save_settings(settings)
         return dest
 
 
