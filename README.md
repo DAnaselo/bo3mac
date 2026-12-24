@@ -120,7 +120,7 @@ cd bo3mac
 ./install.sh
 ```
 
-It keeps its build files (~2 GB) in `~/Library/Caches/bo3mac`, so later runs recompile only what changed. Pass `--cache-dir "/Volumes/YourSSD/bo3mac-cache"` to keep them off your internal SSD, and see `./install.sh --help` for the rest.
+It keeps its build files (~2 GB) in `~/Library/Caches/bo3mac`, so later runs reuse every compiled part of the game that has not changed and compile only bo3mac's own code again. Pass `--cache-dir "/Volumes/YourSSD/bo3mac-cache"` to keep them off your internal SSD, and see `./install.sh --help` for the rest.
 
 ### Packaging the Builder
 
