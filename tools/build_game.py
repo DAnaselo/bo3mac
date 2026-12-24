@@ -110,10 +110,13 @@ class Processes:
         self._running: set[subprocess.Popen] = set()
         self.cancelled = False
 
+    def check(self) -> None:
+        if self.cancelled:
+            raise Cancelled()
+
     def run(self, cmd: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         with self._lock:
-            if self.cancelled:
-                raise Cancelled()
+            self.check()
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, errors="replace", env=env,
@@ -383,7 +386,7 @@ class Build:
         os.makedirs(parent, exist_ok=True)
 
         # ./install.sh and the Builder have their own work folders, but install in the same place.
-        with user_lock(".install.lock"):
+        with user_lock(".install.lock", self.procs.check):
             self.replace_app(app, parent, dest)
         return dest
 
@@ -465,10 +468,17 @@ def settings_folder() -> str:
 
 
 @contextlib.contextmanager
-def user_lock(name: str):
-    """Hold a lock shared by everything of bo3mac this user runs."""
+def user_lock(name: str, check=lambda: None):
+    """Hold a lock shared by everything of bo3mac this user runs. check raises to give up on it."""
     with open(os.path.join(settings_folder(), name), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                check()
+                time.sleep(0.1)
+        check()
         yield
 
 

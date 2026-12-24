@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -282,6 +283,31 @@ class BuildGameTest(unittest.TestCase):
                 rest = proc.stdout.read()
             self.assertEqual(proc.wait(), 0, rest)
         self.assertEqual(os.listdir(os.path.dirname(self.app)), ["BO3 Mac.app"])
+
+    def test_stopping_ends_the_wait_for_another_install(self):
+        self.write(os.path.join(self.app, "old"), "")
+        lock_path = os.path.join(self.home, "Library/Application Support/bo3mac/.install.lock")
+        self.write(lock_path, "")
+        with open(lock_path) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = self.start()
+            self.addCleanup(proc.kill)
+            with proc.stdin, proc.stdout:
+                for line in proc.stdout:
+                    if "Installing" in line:
+                        break
+                time.sleep(0.3)
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 130)  # with the lock still held
+                self.assertIn('"cancelled"', proc.stdout.read())
+        self.assertEqual(os.listdir(self.app), ["old"])
+
+    def test_a_stopped_build_does_not_install_when_the_lock_is_free(self):
+        procs = build_game.Processes()
+        procs.stop()
+        with mock.patch.dict(os.environ, HOME=self.home), self.assertRaises(build_game.Cancelled):
+            with build_game.user_lock(".install.lock", procs.check):
+                self.fail("went on to install")
 
     def test_discarding_leaves_other_files_in_the_work_folder(self):
         self.write(os.path.join(self.work, "mine.txt"), "")
