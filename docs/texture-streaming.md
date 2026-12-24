@@ -20,4 +20,4 @@ Both builds also prepared shaders in the background, which is a separate change.
 
 `tests/stream_sort.cpp` checks the order against a transcription of the game's algorithm, with many equal entries, and measures both. Its first line shows how to build it.
 
-The function is compiled into engine shard 75. `install.sh` rebuilds that shard when you update, and `tools/build_m3.sh` stops with a message if it is older.
+The function is compiled into engine shard 75. `install.sh` and BO3 Mac Builder both run `tools/build_game.py`, which translates every shard again on each build and reuses a compiled one only if nothing in it changed, so an older shard is never linked.
